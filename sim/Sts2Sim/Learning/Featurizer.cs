@@ -40,6 +40,9 @@ public static class Featurizer
         }
     }
 
+    /// <summary>Some creatures have effectively infinite HP (e.g. 10^9 dummies); keep scaled features bounded.</summary>
+    static float Clip(double x) => (float)Math.Clamp(x, -10, 10);
+
     static float Log(double x) => (float)(Math.Sign(x) * Math.Log(1 + Math.Abs(x)));
 
     static readonly double[] GScale = [100, 100, 50, 5, 5, 10, 20, 1, 1, 1, 3, 10, 30, 30, 30, 10, 50, 5, 5];
@@ -49,7 +52,7 @@ public static class Featurizer
     {
         var g = s.GetProperty("g");
         int gi = 0;
-        foreach (var v in g.EnumerateArray()) { if (gi < G) x.F["g"][gi] = (float)(v.GetDouble() / GScale[gi]); gi++; }
+        foreach (var v in g.EnumerateArray()) { if (gi < G) x.F["g"][gi] = Clip(v.GetDouble() / GScale[gi]); gi++; }
         x.I["ch"][0] = s.GetProperty("ch").GetInt32();
         FillIds(s.GetProperty("relics"), x.I["relics"]);
         FillIds(s.GetProperty("potions"), x.I["potions"]);
@@ -87,7 +90,7 @@ public static class Featurizer
             x.I["unit_m"][u] = e.GetProperty("m").GetInt32();
             var uf = e.GetProperty("f").EnumerateArray().Select(v => v.GetDouble()).ToArray(); // isPlayer,isEnemy,alive,hp,maxHp,block,dmg,hits
             double[] sc = [1, 1, 1, 100, 100, 50, 50, 5];
-            for (int i = 0; i < UnitF; i++) x.F["unit_f"][u * UnitF + i] = (float)(uf[i] / sc[i]);
+            for (int i = 0; i < UnitF; i++) x.F["unit_f"][u * UnitF + i] = Clip(uf[i] / sc[i]);
             int bits = e.GetProperty("ib").GetInt32();
             for (int i = 0; i < Intents; i++) x.F["unit_ib"][u * Intents + i] = (bits >> i & 1) != 0 ? 1 : 0;
             int p = 0;
@@ -135,7 +138,7 @@ public static class Featurizer
     {
         Directory.CreateDirectory(outDir);
         var cols = Spec.ToDictionary(sp => sp.name, sp => (sp.isInt ? (object)new List<long[]>() : new List<float[]>()));
-        var label = new List<long>(); var won = new List<float>(); var hpFrac = new List<float>(); var split = new List<long>();
+        var label = new List<long>(); var won = new List<float>(); var lp = new List<float>(); var hpFrac = new List<float>(); var split = new List<long>();
         var combat = new List<long>(); var step = new List<long>(); var combatIds = new Dictionary<string, int>();
         int skipped = 0;
         foreach (var path in inputs)
@@ -154,6 +157,7 @@ public static class Featurizer
                 foreach (var (name, _, isInt) in Spec)
                     if (isInt) ((List<long[]>)cols[name]).Add(x.I[name]); else ((List<float[]>)cols[name]).Add(x.F[name]);
                 label.Add(a);
+                lp.Add(r.TryGetProperty("lp", out var lpe) ? (float)lpe.GetDouble() : 0f);
                 won.Add(r.GetProperty("won").GetInt32());
                 hpFrac.Add(r.GetProperty("hpEnd").GetInt32() / (float)Math.Max(1, r.GetProperty("maxHp").GetInt32()));
                 split.Add(r.GetProperty("split").GetString() == "test" ? 1 : 0);
@@ -172,6 +176,7 @@ public static class Featurizer
         }
         Npy.Write(Path.Combine(outDir, "label.npy"), label.ToArray(), [n]);
         Npy.Write(Path.Combine(outDir, "won.npy"), won.ToArray(), [n]);
+        Npy.Write(Path.Combine(outDir, "lp.npy"), lp.ToArray(), [n]);
         Npy.Write(Path.Combine(outDir, "hpfrac.npy"), hpFrac.ToArray(), [n]);
         Npy.Write(Path.Combine(outDir, "split.npy"), split.ToArray(), [n]);
         Npy.Write(Path.Combine(outDir, "combat.npy"), combat.ToArray(), [n]);

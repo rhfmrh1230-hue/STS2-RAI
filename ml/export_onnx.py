@@ -28,14 +28,16 @@ def main(model_pt, vocab, data_dir, out):
     _, arrays = load_dir(data_dir)
     b = to_tensors(arrays, np.arange(2), "cpu")
     args = tuple(b[n] for n in INPUTS)
-    torch.onnx.export(Wrapper(net), args, out, input_names=INPUTS, output_names=["logits", "win", "hp"],
+    wrapper = Wrapper(net).eval()
+    torch.onnx.export(wrapper, args, out, input_names=INPUTS, output_names=["logits", "win", "hp"],
                       dynamic_axes={n: {0: "batch"} for n in INPUTS + ["logits", "win", "hp"]}, opset_version=17, dynamo=False)
     # parity check
     import onnxruntime as ort
     sess = ort.InferenceSession(out, providers=["CPUExecutionProvider"])
     o = sess.run(None, {n: b[n].numpy() for n in INPUTS})
+    wrapper.eval()  # export restores the module's prior mode
     with torch.no_grad():
-        t = Wrapper(net)(*args)
+        t = wrapper(*args)
     print("exported", out, "max |diff| logits", float(np.abs(o[0] - t[0].numpy()).max()), "win", float(np.abs(o[1] - t[1].numpy()).max()))
 
 

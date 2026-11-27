@@ -5,8 +5,21 @@ import json
 import sys
 
 
-def main(path: str) -> None:
+def split_of(scenario: str) -> str:
+    """Same as C# Modes.SplitOf: int32 string hash of the run id, 20% of runs are test."""
+    h = 23
+    for ch in scenario.split("@")[0]:
+        h = (h * 31 + ord(ch)) & 0xFFFFFFFF
+    if h >= 2**31:
+        h -= 2**32
+    return "test" if abs(h) % 5 == 0 else "train"
+
+
+def main(path: str, split: str = "all") -> None:
     rows = [json.loads(l) for l in open(path) if l.strip()]
+    if split != "all":
+        rows = [r for r in rows if r.get("split", split_of(r["scenario"])) == split]
+        print(f"[split={split}]")
     by_bot = collections.defaultdict(list)
     for r in rows:
         by_bot[r["bot"]].append(r)
@@ -63,4 +76,4 @@ def main(path: str) -> None:
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "all")

@@ -24,6 +24,7 @@ return HeadlessLoop.Run(async () =>
         "gen" => await Modes.Gen(),
         "vocab" => Modes.WriteVocab(),
         "featurize" => Modes.Featurize(),
+        "selfplay" => await Modes.SelfPlayMode(),
         var m => throw new ArgumentException($"unknown PROBE_MODE {m}"),
     };
 });
@@ -132,7 +133,7 @@ static class Modes
                 Console.WriteLine("RESULT " + System.Text.Json.JsonSerializer.Serialize(new
                 {
                     bot = bot.Name, scenario = f.Scenario.Name, character = f.Scenario.Character, encounter = f.Scenario.Encounter,
-                    room = f.RoomType, act = f.Act, startHp = f.Scenario.Loadout.CurrentHp, maxHp = f.Scenario.Loadout.MaxHp,
+                    room = f.RoomType, act = f.Act, split = SplitOf(f.Scenario.Name), startHp = f.Scenario.Loadout.CurrentHp, maxHp = f.Scenario.Loadout.MaxHp,
                     humanHpAfter = f.HumanHpAfter, humanDied = f.HumanDied,
                     won = r.Won, hp = r.Hp, turns = r.Turns, actions = r.Actions, ms = Math.Round(r.Ms), error = r.Error,
                 }));
@@ -273,6 +274,37 @@ static class Modes
             if (gen.Combats % 10 == 0) Console.Error.WriteLine($"[gen] {gen.Combats}/{jobs.Count} combats, {gen.Decisions} decisions, won {wins}, failed {gen.Failed}, missing {gen.Missing}, {sw.Elapsed.TotalMinutes:F1} min");
         }
         Console.WriteLine($"[gen] done: {gen.Combats} combats, {gen.Decisions} decisions, won {wins}, failed {gen.Failed}, missing {gen.Missing}, {sw.Elapsed.TotalMinutes:F1} min");
+        return 0;
+    }
+
+    public static string SplitOf(string scenarioName) =>
+        Math.Abs(StableHash(scenarioName.Split('@')[0])) % 5 == 0 ? "test" : "train";
+
+    /// <summary>
+    /// PPO self-play on train-split history fights. Env: NET_MODEL, SP_OUT dir, SP_N combats per process, SP_ITER (seed
+    /// salt), SP_T temperature (1 = on-policy), PROBE_SHARD k/N.
+    /// </summary>
+    public static async Task<int> SelfPlayMode()
+    {
+        var all = RunHistoryScenarios.AllFights(RunHistoryScenarios.FindHistoryFiles(Environment.GetEnvironmentVariable("PROBE_HISTORY")), out _);
+        var train = all.Where(f => SplitOf(f.Scenario.Name) == "train").ToList();
+        var shard = (Environment.GetEnvironmentVariable("PROBE_SHARD") ?? "0/1").Split('/').Select(int.Parse).ToArray();
+        int n = EnvInt("SP_N", 100), iter = EnvInt("SP_ITER", 0);
+        double t = double.Parse(Environment.GetEnvironmentVariable("SP_T") ?? "1", System.Globalization.CultureInfo.InvariantCulture);
+        string outDir = Environment.GetEnvironmentVariable("SP_OUT") ?? "selfplay";
+        Directory.CreateDirectory(outDir);
+        var rng = new Random(iter * 1000 + shard[0]);
+        using var sp = new Sts2Sim.Learning.SelfPlay(NetModel(), Path.Combine(outDir, $"sp_{iter}_{shard[0]}.jsonl.gz"), t, iter * 7919 + shard[0]);
+        int wins = 0;
+        var sw = Stopwatch.StartNew();
+        for (int i = 0; i < n; i++)
+        {
+            var f = train[rng.Next(train.Count)];
+            var sc = f.Scenario with { Seed = $"{f.Scenario.Seed}#sp{iter}.{shard[0]}.{i}" };
+            var r = await sp.Play(sc, $"{f.Scenario.Name}#sp{iter}.{shard[0]}.{i}", "train");
+            wins += r.Won ? 1 : 0;
+        }
+        Console.WriteLine($"[selfplay] iter {iter} shard {shard[0]}: {sp.Combats} combats, {sp.Decisions} decisions, won {wins}, failed {sp.Failed}, {sw.Elapsed.TotalSeconds:F0}s");
         return 0;
     }
 

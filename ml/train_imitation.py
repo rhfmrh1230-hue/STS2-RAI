@@ -43,7 +43,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("data"); ap.add_argument("vocab"); ap.add_argument("out")
     ap.add_argument("--epochs", type=int, default=12); ap.add_argument("--bs", type=int, default=512)
-    ap.add_argument("--lr", type=float, default=1e-3); ap.add_argument("--value_w", type=float, default=0.5)
+    ap.add_argument("--lr", type=float, default=3e-4); ap.add_argument("--value_w", type=float, default=0.25)
+    ap.add_argument("--wd", type=float, default=0.02)
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -54,11 +55,12 @@ def main():
         test_idx = train_idx
     print(f"samples {meta['samples']} train {len(train_idx)} test {len(test_idx)} device {device}")
     net = Net(load_vocab(args.vocab)).to(device)
-    opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
+    opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=args.wd)
     steps = args.epochs * (len(train_idx) // args.bs + 1)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=steps)
     rng = np.random.default_rng(0)
     best = None
+    best_pol = best_val = None
     for ep in range(args.epochs):
         t0 = time.time()
         perm = rng.permutation(train_idx)
@@ -77,9 +79,17 @@ def main():
         ev = evaluate(net, arrays, test_idx, device)
         print(f"epoch {ep + 1:2d}  train policy {tot['pl'] / tot['n']:.3f} value {tot['vl'] / tot['n']:.3f} | "
               f"test acc {ev['policy_acc']:.3f} value_bce {ev['value_bce']:.3f} brier {ev['brier']:.4f}  ({time.time() - t0:.0f}s)", flush=True)
-        if best is None or ev["policy_acc"] > best["policy_acc"]:
+        # select on policy accuracy minus a penalty for poorly calibrated values
+        ev["score"] = ev["policy_acc"] - 2.0 * ev["brier"]
+        ev["epoch"] = ep + 1
+        if best is None or ev["score"] > best["score"]:
             best = ev
             torch.save(net.state_dict(), os.path.join(args.out, "model.pt"))
+        # separate best checkpoints: policy and value peak at different epochs on small data
+        if best_pol is None or ev["policy_acc"] > best_pol:
+            best_pol = ev["policy_acc"]; torch.save(net.state_dict(), os.path.join(args.out, "model_policy.pt"))
+        if best_val is None or ev["brier"] < best_val:
+            best_val = ev["brier"]; torch.save(net.state_dict(), os.path.join(args.out, "model_value.pt"))
     json.dump(best, open(os.path.join(args.out, "eval.json"), "w"), indent=1)
     print("best:", json.dumps({k: v for k, v in best.items() if k != "calibration"}))
     print("calibration (pred bin, n, actual win rate):")

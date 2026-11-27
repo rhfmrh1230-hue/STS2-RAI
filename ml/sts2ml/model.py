@@ -11,10 +11,10 @@ CAND_INPUTS = ["cand_t", "cand_h", "cand_u", "cand_p", "cand_ch", "cand_mask"]
 INPUTS = STATE_INPUTS + CAND_INPUTS
 
 
-def mlp(i, h, o, n=2):
+def mlp(i, h, o, n=2, drop=0.1):
     layers, d = [], i
     for _ in range(n - 1):
-        layers += [nn.Linear(d, h), nn.GELU()]
+        layers += [nn.Linear(d, h), nn.GELU(), nn.Dropout(drop)]
         d = h
     layers.append(nn.Linear(d, o))
     return nn.Sequential(*layers)
@@ -44,10 +44,12 @@ class Net(nn.Module):
         self.atype = nn.Embedding(8, 16)
         self.hand_enc = mlp(48 + 8 + 5, d, d)
         self.unit_enc = mlp(32 + 8 + 15 + 24, d, d)
-        self.state_enc = mlp(19 + 8 + 24 + 24 + 2 * d + 3 * 48 + 2 * d + d + 48 + 3, 2 * d, 2 * d, n=3)
+        state_in = 19 + 8 + 24 + 24 + 2 * d + 3 * 48 + 2 * d + d + 48 + 3
+        self.state_norm = nn.LayerNorm(state_in)
+        self.state_enc = mlp(state_in, 2 * d, 2 * d, n=3)
         self.cand_enc = mlp(16 + d + d + 24 + 48, d, d)
         self.score = mlp(2 * d + d, d, 1)
-        self.value = mlp(2 * d, d, 2)
+        self.value = mlp(2 * d, d, 2, drop=0.3)
         self.d = d
 
     def forward(self, x: dict):
@@ -69,7 +71,7 @@ class Net(nn.Module):
         sel = self.card(x["sel_o"])                                      # B,O,48
         s = torch.cat([x["g"], self.char(x["ch"][:, 0]), relics, potions, masked_pool(hv, hmask),
                        bags.reshape(B, -1), masked_pool(uv, enemy), player_unit, sel.sum(1), x["sel_f"]], -1)
-        s = self.state_enc(s)                                            # B,2d
+        s = self.state_enc(self.state_norm(s))                           # B,2d
         # candidates
         zero_h = torch.zeros(B, 1, self.d, device=hv.device)
         hv_pad = torch.cat([hv, zero_h], 1)                              # index H = none

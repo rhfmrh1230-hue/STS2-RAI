@@ -5,12 +5,12 @@ import os
 import numpy as np
 import torch
 
-LABELS = ["label", "won", "hpfrac", "split", "combat", "step"]
+LABELS = ["label", "won", "hpfrac", "split", "combat", "step", "lp"]
 
 
 def load_dir(path: str):
     meta = json.load(open(os.path.join(path, "meta.json")))
-    names = [s["name"] for s in meta["spec"]] + LABELS
+    names = [s["name"] for s in meta["spec"]] + [l for l in LABELS if os.path.exists(os.path.join(path, l + ".npy"))]
     arrays = {n: np.load(os.path.join(path, n + ".npy"), mmap_mode="r") for n in names}
     return meta, arrays
 
