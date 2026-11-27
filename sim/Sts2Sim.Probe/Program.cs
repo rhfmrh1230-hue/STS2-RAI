@@ -25,6 +25,7 @@ return HeadlessLoop.Run(async () =>
         "vocab" => Modes.WriteVocab(),
         "featurize" => Modes.Featurize(),
         "selfplay" => await Modes.SelfPlayMode(),
+        "xit" => await Modes.XitMode(),
         var m => throw new ArgumentException($"unknown PROBE_MODE {m}"),
     };
 });
@@ -131,6 +132,7 @@ static class Modes
                     "beamwide" => new BeamBot(width: 12, verify: 8, maxNodes: 1500),
                     "rollout" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2),
                     "net" => new Sts2Sim.Learning.NetBot(NetModel()),
+                    "netsearch" => new Sts2Sim.Learning.SearchBot(NetModel(), f.Scenario.Name.GetHashCode()),
                     _ => throw new ArgumentException(bn),
                 };
                 var r = await BotRunner.PlayCombat(bot, f.Scenario);
@@ -309,6 +311,31 @@ static class Modes
             wins += r.Won ? 1 : 0;
         }
         Console.WriteLine($"[selfplay] iter {iter} shard {shard[0]}: {sp.Combats} combats, {sp.Decisions} decisions, won {wins}, failed {sp.Failed}, {sw.Elapsed.TotalSeconds:F0}s");
+        return 0;
+    }
+
+    /// <summary>Expert-iteration self-play (search targets). Env: NET_MODEL, SP_OUT, SP_N, SP_ITER, XIT_TAU, PROBE_SHARD.</summary>
+    public static async Task<int> XitMode()
+    {
+        var all = RunHistoryScenarios.AllFights(RunHistoryScenarios.FindHistoryFiles(Environment.GetEnvironmentVariable("PROBE_HISTORY")), out _);
+        var train = all.Where(f => SplitOf(f.Scenario.Name) == "train").ToList();
+        var shard = (Environment.GetEnvironmentVariable("PROBE_SHARD") ?? "0/1").Split('/').Select(int.Parse).ToArray();
+        int n = EnvInt("SP_N", 20), iter = EnvInt("SP_ITER", 0);
+        double tau = double.Parse(Environment.GetEnvironmentVariable("XIT_TAU") ?? "0.03", System.Globalization.CultureInfo.InvariantCulture);
+        string outDir = Environment.GetEnvironmentVariable("SP_OUT") ?? "xit";
+        Directory.CreateDirectory(outDir);
+        var rng = new Random(iter * 1000 + shard[0] + 17);
+        using var sp = new Sts2Sim.Learning.SearchSelfPlay(NetModel(), Path.Combine(outDir, $"xit_{iter}_{shard[0]}.jsonl.gz"), tau, iter * 7919 + shard[0]);
+        int wins = 0;
+        var sw = Stopwatch.StartNew();
+        for (int i = 0; i < n; i++)
+        {
+            var f = train[rng.Next(train.Count)];
+            var sc = f.Scenario with { Seed = $"{f.Scenario.Seed}#x{iter}.{shard[0]}.{i}" };
+            var r = await sp.Play(sc, $"{f.Scenario.Name}#x{iter}.{shard[0]}.{i}", "train");
+            wins += r.Won ? 1 : 0;
+        }
+        Console.WriteLine($"[xit] iter {iter} shard {shard[0]}: {sp.Combats} combats, {sp.Decisions} decisions, won {wins}, failed {sp.Failed}, restores {sp.Restores}, {sw.Elapsed.TotalSeconds:F0}s");
         return 0;
     }
 

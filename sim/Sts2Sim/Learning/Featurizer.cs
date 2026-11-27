@@ -138,7 +138,8 @@ public static class Featurizer
     {
         Directory.CreateDirectory(outDir);
         var cols = Spec.ToDictionary(sp => sp.name, sp => (sp.isInt ? (object)new List<long[]>() : new List<float[]>()));
-        var label = new List<long>(); var won = new List<float>(); var lp = new List<float>(); var hpFrac = new List<float>(); var split = new List<long>();
+        var label = new List<long>(); var won = new List<float>(); var lp = new List<float>();
+        var pi = new List<float[]>(); var rstep = new List<float>(); var hpFrac = new List<float>(); var split = new List<long>();
         var combat = new List<long>(); var step = new List<long>(); var combatIds = new Dictionary<string, int>();
         int skipped = 0;
         foreach (var path in inputs)
@@ -158,6 +159,11 @@ public static class Featurizer
                     if (isInt) ((List<long[]>)cols[name]).Add(x.I[name]); else ((List<float[]>)cols[name]).Add(x.F[name]);
                 label.Add(a);
                 lp.Add(r.TryGetProperty("lp", out var lpe) ? (float)lpe.GetDouble() : 0f);
+                var piv = new float[Cands];
+                if (r.TryGetProperty("pi", out var pie)) { int j = 0; foreach (var e in pie.EnumerateArray()) { if (j < Cands) piv[j] = (float)e.GetDouble(); j++; } }
+                else piv[a] = 1;
+                pi.Add(piv);
+                rstep.Add(r.TryGetProperty("r", out var re) ? (float)re.GetDouble() : 0f);
                 won.Add(r.GetProperty("won").GetInt32());
                 hpFrac.Add(r.GetProperty("hpEnd").GetInt32() / (float)Math.Max(1, r.GetProperty("maxHp").GetInt32()));
                 split.Add(r.GetProperty("split").GetString() == "test" ? 1 : 0);
@@ -177,6 +183,8 @@ public static class Featurizer
         Npy.Write(Path.Combine(outDir, "label.npy"), label.ToArray(), [n]);
         Npy.Write(Path.Combine(outDir, "won.npy"), won.ToArray(), [n]);
         Npy.Write(Path.Combine(outDir, "lp.npy"), lp.ToArray(), [n]);
+        Npy.Write(Path.Combine(outDir, "pi.npy"), pi.SelectMany(v => v).ToArray(), [n, Cands]);
+        Npy.Write(Path.Combine(outDir, "rstep.npy"), rstep.ToArray(), [n]);
         Npy.Write(Path.Combine(outDir, "hpfrac.npy"), hpFrac.ToArray(), [n]);
         Npy.Write(Path.Combine(outDir, "split.npy"), split.ToArray(), [n]);
         Npy.Write(Path.Combine(outDir, "combat.npy"), combat.ToArray(), [n]);

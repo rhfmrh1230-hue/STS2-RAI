@@ -49,7 +49,8 @@ class Net(nn.Module):
         self.state_enc = mlp(state_in, 2 * d, 2 * d, n=3)
         self.cand_enc = mlp(16 + d + d + 24 + 48, d, d)
         self.score = mlp(2 * d + d, d, 1)
-        self.value = mlp(2 * d, d, 2, drop=0.3)
+        # value heads: [win logit, hp-fraction logit, return (won*(1+0.5hp) - future potion costs)]
+        self.value = mlp(2 * d, d, 3, drop=0.3)
         self.d = d
 
     def forward(self, x: dict):
@@ -88,7 +89,25 @@ class Net(nn.Module):
         logits = self.score(torch.cat([s.unsqueeze(1).expand(-1, cv.shape[1], -1), cv], -1)).squeeze(-1)
         logits = logits.masked_fill(x["cand_mask"] <= 0, -1e9)
         v = self.value(s)
-        return logits, v[:, 0], v[:, 1]                                  # policy logits, win logit, hp-frac logit
+        return logits, v[:, 0], v[:, 1], v[:, 2]                         # policy logits, win logit, hp-frac logit, return
+
+
+def load_compatible(net, state_dict):
+    """Load a checkpoint, skipping tensors whose shape changed (e.g. a value head that gained an output)."""
+    own = net.state_dict()
+    skipped = []
+    for k, v in state_dict.items():
+        if k not in own:
+            skipped.append(k)
+        elif own[k].shape == v.shape:
+            own[k] = v
+        elif own[k].dim() == v.dim() and own[k].shape[0] > v.shape[0] and own[k].shape[1:] == v.shape[1:]:
+            own[k][: v.shape[0]] = v          # head gained outputs: keep the old ones, new rows stay initialised
+            skipped.append(k + " (partial)")
+        else:
+            skipped.append(k)
+    net.load_state_dict(own)
+    return skipped
 
 
 def load_vocab(path):

@@ -23,7 +23,7 @@ def evaluate(net, arrays, idx, device, bs=2048):
     with torch.no_grad():
         for i in range(0, len(idx), bs):
             b = to_tensors(arrays, idx[i:i + bs], device)
-            logits, vw, vh = net(b)
+            logits, vw, vh, _ = net(b)
             c += (logits.argmax(-1) == b["label"]).sum().item()
             n += len(b["label"])
             vloss += F.binary_cross_entropy_with_logits(vw, b["won"], reduction="sum").item()
@@ -67,7 +67,7 @@ def main():
         tot = {"pl": 0.0, "vl": 0.0, "n": 0}
         for i in range(0, len(perm), args.bs):
             b = to_tensors(arrays, np.sort(perm[i:i + args.bs]), device)
-            logits, vw, vh = net(b)
+            logits, vw, vh, _ = net(b)
             pl = F.cross_entropy(logits, b["label"])
             vl = F.binary_cross_entropy_with_logits(vw, b["won"]) + 0.5 * F.binary_cross_entropy_with_logits(vh, b["hpfrac"])
             loss = pl + args.value_w * vl

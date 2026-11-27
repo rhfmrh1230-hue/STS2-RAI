@@ -5,7 +5,7 @@ import os
 import numpy as np
 import torch
 
-LABELS = ["label", "won", "hpfrac", "split", "combat", "step", "lp"]
+LABELS = ["label", "won", "hpfrac", "split", "combat", "step", "lp", "pi", "rstep"]
 
 
 def load_dir(path: str):

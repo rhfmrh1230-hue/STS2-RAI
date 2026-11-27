@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 from sts2ml.data import load_dir, to_tensors
-from sts2ml.model import INPUTS, Net, load_vocab
+from sts2ml.model import INPUTS, Net, load_compatible, load_vocab
 
 
 class Wrapper(torch.nn.Module):
@@ -17,20 +17,22 @@ class Wrapper(torch.nn.Module):
         self.net = net
 
     def forward(self, *args):
-        logits, win, hp = self.net(dict(zip(INPUTS, args)))
-        return logits, torch.sigmoid(win), torch.sigmoid(hp)
+        logits, win, hp, ret = self.net(dict(zip(INPUTS, args)))
+        return logits, torch.sigmoid(win), torch.sigmoid(hp), ret
 
 
 def main(model_pt, vocab, data_dir, out):
     net = Net(load_vocab(vocab))
-    net.load_state_dict(torch.load(model_pt, map_location="cpu"))
+    skipped = load_compatible(net, torch.load(model_pt, map_location="cpu"))
+    if skipped:
+        print("note: freshly initialised (shape changed):", skipped)
     net.eval()
     _, arrays = load_dir(data_dir)
     b = to_tensors(arrays, np.arange(2), "cpu")
     args = tuple(b[n] for n in INPUTS)
     wrapper = Wrapper(net).eval()
-    torch.onnx.export(wrapper, args, out, input_names=INPUTS, output_names=["logits", "win", "hp"],
-                      dynamic_axes={n: {0: "batch"} for n in INPUTS + ["logits", "win", "hp"]}, opset_version=17, dynamo=False)
+    torch.onnx.export(wrapper, args, out, input_names=INPUTS, output_names=["logits", "win", "hp", "ret"],
+                      dynamic_axes={n: {0: "batch"} for n in INPUTS + ["logits", "win", "hp", "ret"]}, opset_version=17, dynamo=False)
     # parity check
     import onnxruntime as ort
     sess = ort.InferenceSession(out, providers=["CPUExecutionProvider"])

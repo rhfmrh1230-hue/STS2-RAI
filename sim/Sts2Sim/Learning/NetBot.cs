@@ -16,7 +16,7 @@ public sealed class OnnxModel : IDisposable
         _session = new InferenceSession(path, opts);
     }
 
-    public sealed record Output(float[] Logits, float Win, float HpFrac);
+    public sealed record Output(float[] Logits, float Win, float HpFrac, float Ret);
 
     public Output Run(Featurizer.Sample x)
     {
@@ -30,7 +30,8 @@ public sealed class OnnxModel : IDisposable
         }
         using var res = _session.Run(inputs);
         var arr = res.ToArray();
-        return new Output(arr[0].AsTensor<float>().ToArray(), arr[1].AsTensor<float>().GetValue(0), arr[2].AsTensor<float>().GetValue(0));
+        return new Output(arr[0].AsTensor<float>().ToArray(), arr[1].AsTensor<float>().GetValue(0), arr[2].AsTensor<float>().GetValue(0),
+            arr.Length > 3 ? arr[3].AsTensor<float>().GetValue(0) : float.NaN);
     }
 
     /// <summary>Encode + featurize the session's current decision with the given candidates.</summary>

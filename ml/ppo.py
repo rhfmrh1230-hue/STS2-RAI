@@ -14,7 +14,7 @@ import torch
 import torch.nn.functional as F
 
 from sts2ml.data import load_dir, to_tensors
-from sts2ml.model import Net, load_vocab
+from sts2ml.model import Net, load_compatible, load_vocab
 
 
 def main():
@@ -30,7 +30,7 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     net = Net(load_vocab(args.vocab)).to(device)
-    net.load_state_dict(torch.load(args.init, map_location=device))
+    load_compatible(net, torch.load(args.init, map_location=device))
     _, sp = load_dir(args.sp)
     n = len(sp["label"])
     won = np.asarray(sp["won"], dtype=np.float32)
@@ -44,7 +44,7 @@ def main():
         for i in range(0, n, 2048):
             idx = np.arange(i, min(n, i + 2048))
             b = to_tensors(sp, idx, device)
-            _, vw, vh = net(b)
+            _, vw, vh, _ = net(b)
             base[idx] = (torch.sigmoid(vw) + args.hp_w * torch.sigmoid(vh)).cpu().numpy()
     adv = ret - base
     adv_n = (adv - adv.mean()) / (adv.std() + 1e-6)
@@ -66,7 +66,7 @@ def main():
         for i in range(0, n, args.bs):
             idx = np.sort(perm[i:i + args.bs])
             b = to_tensors(sp, idx, device)
-            logits, vw, vh = net(b)
+            logits, vw, vh, _ = net(b)
             logp_all = F.log_softmax(logits, -1)
             logp = logp_all.gather(1, b["label"].unsqueeze(1)).squeeze(1)
             ratio = torch.exp(logp - b["lp"])
@@ -79,7 +79,7 @@ def main():
             if teacher is not None:
                 ti = np.sort(rng.choice(t_train, size=min(args.bs, len(t_train)), replace=False))
                 tb = to_tensors(teacher, ti, device)
-                tl, _, _ = net(tb)
+                tl, _, _, _ = net(tb)
                 loss = loss + args.imit * F.cross_entropy(tl, tb["label"])
             opt.zero_grad(set_to_none=True)
             loss.backward()
