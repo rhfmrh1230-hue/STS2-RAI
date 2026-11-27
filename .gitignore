@@ -1,0 +1,10 @@
+# Game binaries and decompiled source: local reference only, never commit
+_gamelib/
+_decompiled/
+# Build outputs
+bin/
+obj/
+*.user
+__pycache__/
+.venv/
+_userdata/

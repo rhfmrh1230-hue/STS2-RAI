@@ -1,0 +1,55 @@
+using System.Reflection;
+using HarmonyLib;
+
+namespace HeadlessProbe;
+
+/// <summary>Patches to sts2.dll itself for subsystems irrelevant to simulation (saves, UI, platform).</summary>
+public static class GameShim
+{
+    public static void Install()
+    {
+        var h = new Harmony("sts2rai.gameshim");
+        var asm = typeof(MegaCrit.Sts2.Core.Models.ModelDb).Assembly;
+        // Save-file migrations: irrelevant to simulation; registering them touches controller config (Godot StringName).
+        Skip(h, asm, "MegaCrit.Sts2.Core.Saves.Migrations.MigrationRegistry", "RegisterAllMigrations");
+        Skip(h, asm, "MegaCrit.Sts2.Core.Saves.Migrations.MigrationManager", "ValidateMigrationPaths");
+
+        // Command line: no args headless. Its cctor builds a Godot.Collections.Dictionary.
+        var clh = asm.GetType("MegaCrit.Sts2.Core.Helpers.CommandLineHelper", true)!;
+        h.Patch(AccessTools.Constructor(clh, searchForStatic: true), prefix: P(nameof(SkipPrefix)));
+        h.Patch(AccessTools.Method(clh, "HasArg"), prefix: P(nameof(FalsePrefix)));
+        h.Patch(AccessTools.Method(clh, "TryGetValue"), prefix: P(nameof(TryGetNullPrefix)));
+        h.Patch(AccessTools.Method(clh, "GetValue"), prefix: P(nameof(NullStringPrefix)));
+
+        // Speech bubbles: pure VFX, returns a node (null = none shown).
+        h.Patch(AccessTools.Method(asm.GetType("MegaCrit.Sts2.Core.Commands.TalkCmd", true), "Play"), prefix: P(nameof(NullObjectPrefix)));
+
+        // Fake Merchant flavour lines read loc tables directly.
+        h.Patch(AccessTools.Method(asm.GetType("MegaCrit.Sts2.Core.Models.Monsters.FakeMerchantMonster", true), "GetLinesForMove"), prefix: P(nameof(NoLinesPrefix)));
+
+        // Localization: no loc tables headless; text is cosmetic, return the key.
+        var loc = asm.GetType("MegaCrit.Sts2.Core.Localization.LocString", true)!;
+        h.Patch(AccessTools.Method(loc, "GetFormattedText"), prefix: P(nameof(LocKeyPrefix)));
+        h.Patch(AccessTools.Method(loc, "GetRawText"), prefix: P(nameof(LocKeyPrefix)));
+        foreach (var m in AccessTools.GetDeclaredMethods(loc).Where(m => m.Name == "Exists"))
+            h.Patch(m, prefix: P(nameof(TruePrefix)));
+    }
+
+    static void Skip(Harmony h, Assembly asm, string type, string method)
+    {
+        var m = AccessTools.Method(asm.GetType(type, true), method) ?? throw new MissingMethodException(type, method);
+        h.Patch(m, prefix: new HarmonyMethod(typeof(GameShim).GetMethod(nameof(SkipPrefix), BindingFlags.Static | BindingFlags.NonPublic)));
+    }
+
+    static HarmonyMethod P(string name) => new(typeof(GameShim).GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic));
+
+    static bool SkipPrefix() => false;
+    static bool NoLinesPrefix(ref IEnumerable<MegaCrit.Sts2.Core.Localization.LocString> __result) { __result = []; return false; }
+    static bool NullObjectPrefix(ref object? __result) { __result = null; return false; }
+    static bool LocKeyPrefix(MegaCrit.Sts2.Core.Localization.LocString __instance, ref string __result)
+    { __result = __instance.LocTable + "." + __instance.LocEntryKey; return false; }
+    static bool FalsePrefix(ref bool __result) { __result = false; return false; }
+    static bool TruePrefix(ref bool __result) { __result = true; return false; }
+    static bool NullStringPrefix(ref string? __result) { __result = null; return false; }
+    static bool TryGetNullPrefix(ref bool __result, ref string? __1) { __1 = null; __result = false; return false; }
+}
