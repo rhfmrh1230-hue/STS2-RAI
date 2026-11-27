@@ -174,6 +174,10 @@ public static class RunHistoryScenarios
             potions.AddRange(g.PotionUsed);
             potions.AddRange(g.PotionDiscarded);
         }
+        // undoing downgrades / older builds can exceed a card's current max upgrade level
+        foreach (var c in deck)
+            if (c.Id is { } id && ModelDb.GetByIdOrNull<CardModel>(id) is { } model)
+                c.CurrentUpgradeLevel = Math.Clamp(c.CurrentUpgradeLevel, 0, model.MaxUpgradeLevel);
         int slots = p.MaxPotionSlotCount;
         var potionList = potions.Take(slots).Select((id, i) => new SerializablePotion { Id = id, SlotIndex = i }).ToList();
         // HP entering = HP at the end of the previous floor (this floor's stats also include post-combat healing)

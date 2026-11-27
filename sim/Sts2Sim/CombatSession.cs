@@ -174,7 +174,8 @@ public sealed class CombatSession
         var scope = CardSelectCmd.UseSelector(selector);
         var session = new CombatSession(new CombatSnapshot(baseRun, encounterId, []), run, selector, scope);
         Live = session;
-        var encounter = ModelDb.AllEncounters.First(e => e.Id.Entry == encounterId).ToMutable();
+        var encounter = (ModelDb.AllEncounters.FirstOrDefault(e => e.Id.Entry == encounterId)
+                         ?? ModelDb.All.OfType<EncounterModel>().First(e => e.Id.Entry == encounterId)).ToMutable();
         session.RoomType = encounter.RoomType;
         await RunManager.Instance.EnterRoomDebug(encounter.RoomType, model: encounter, showTransition: false);
         SimProfile.Since("restore.enterRoom", ref t0);

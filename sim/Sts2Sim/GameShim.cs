@@ -45,6 +45,12 @@ public static class GameShim
             h.Patch(AccessTools.PropertyGetter(csType, "Players"), prefix: P(nameof(FastPlayersPrefix)));
         }
 
+        // Relics that read the current map point / map, which a simulated combat doesn't have (null => not marked).
+        var fur = asm.GetType("MegaCrit.Sts2.Core.Models.Relics.FurCoat", true)!;
+        h.Patch(AccessTools.Method(fur, "BeforeCombatStart"), prefix: P(nameof(NoMapPointPrefix)));
+        h.Patch(AccessTools.Method(fur, "AfterCreatureAddedToCombat"), prefix: P(nameof(NoMapPointPrefix)));
+        h.Patch(AccessTools.Method(asm.GetType("MegaCrit.Sts2.Core.Models.Relics.Pantograph", true), "AfterRoomEntered"), prefix: P(nameof(NoMapPointPrefix)));
+
         // Localization: no loc tables headless; text is cosmetic, return the key.
         var loc = asm.GetType("MegaCrit.Sts2.Core.Localization.LocString", true)!;
         h.Patch(AccessTools.Method(loc, "GetFormattedText"), prefix: P(nameof(LocKeyPrefix)));
@@ -62,6 +68,14 @@ public static class GameShim
     static HarmonyMethod P(string name) => new(typeof(GameShim).GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic));
 
     static bool SkipPrefix() => false;
+
+    static bool NoMapPointPrefix(MegaCrit.Sts2.Core.Models.RelicModel __instance, ref Task __result)
+    {
+        var rs = __instance.Owner.RunState;
+        if (rs.CurrentMapPoint != null && rs.Map != null) return true;
+        __result = Task.CompletedTask;
+        return false;
+    }
 
     static readonly AccessTools.FieldRef<MegaCrit.Sts2.Core.Combat.CombatState, List<MegaCrit.Sts2.Core.Entities.Creatures.Creature>> Allies =
         AccessTools.FieldRefAccess<MegaCrit.Sts2.Core.Combat.CombatState, List<MegaCrit.Sts2.Core.Entities.Creatures.Creature>>("_allies");

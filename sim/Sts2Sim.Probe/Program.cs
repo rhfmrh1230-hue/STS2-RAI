@@ -21,6 +21,9 @@ return HeadlessLoop.Run(async () =>
         "profile" => await Modes.Profile(),
         "micro" => await Modes.Micro(),
         "leak" => await Modes.Leak(),
+        "gen" => await Modes.Gen(),
+        "vocab" => Modes.WriteVocab(),
+        "featurize" => Modes.Featurize(),
         var m => throw new ArgumentException($"unknown PROBE_MODE {m}"),
     };
 });
@@ -97,6 +100,10 @@ static class Modes
     /// Benchmark bots on the fights that ended the user's lost runs (from run history).
     /// Env: BOTS=random,greedy,beam  PROBE_SHARD=k/N  PROBE_LIMIT=n. Prints one "RESULT {json}" line per (bot, scenario).
     /// </summary>
+    static Sts2Sim.Learning.OnnxModel? _netModel;
+    static Sts2Sim.Learning.OnnxModel NetModel() =>
+        _netModel ??= new Sts2Sim.Learning.OnnxModel(Environment.GetEnvironmentVariable("NET_MODEL") ?? throw new ArgumentException("NET_MODEL"));
+
     public static async Task<int> Bots()
     {
         var all = RunHistoryScenarios.AllFights(RunHistoryScenarios.FindHistoryFiles(Environment.GetEnvironmentVariable("PROBE_HISTORY")), out _);
@@ -118,6 +125,7 @@ static class Modes
                     "beam" => new BeamBot(),
                     "beamwide" => new BeamBot(width: 12, verify: 8, maxNodes: 1500),
                     "rollout" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2),
+                    "net" => new Sts2Sim.Learning.NetBot(NetModel()),
                     _ => throw new ArgumentException(bn),
                 };
                 var r = await BotRunner.PlayCombat(bot, f.Scenario);
@@ -214,6 +222,61 @@ static class Modes
         }
         return 0;
     }
+
+    /// <summary>FEAT_IN: dir with *.jsonl.gz (searched recursively); FEAT_OUT: output dir for .npy tensors.</summary>
+    public static int Featurize()
+    {
+        var inDir = Environment.GetEnvironmentVariable("FEAT_IN") ?? throw new ArgumentException("FEAT_IN");
+        var files = Directory.GetFiles(inDir, "*.jsonl.gz", SearchOption.AllDirectories).OrderBy(f => f).ToList();
+        Console.WriteLine($"[featurize] {files.Count} files");
+        Sts2Sim.Learning.Featurizer.ConvertToNpy(files, Environment.GetEnvironmentVariable("FEAT_OUT") ?? throw new ArgumentException("FEAT_OUT"));
+        return 0;
+    }
+
+    public static int WriteVocab()
+    {
+        var path = Environment.GetEnvironmentVariable("GEN_VOCAB") ?? "vocab.json";
+        Sts2Sim.Learning.Vocab.Write(path);
+        Console.WriteLine($"[vocab] cards={Sts2Sim.Learning.Vocab.Cards.Count} powers={Sts2Sim.Learning.Vocab.Powers.Count} monsters={Sts2Sim.Learning.Vocab.Monsters.Count} relics={Sts2Sim.Learning.Vocab.Relics.Count} potions={Sts2Sim.Learning.Vocab.Potions.Count} -> {path}");
+        return 0;
+    }
+
+    /// <summary>
+    /// Imitation data: a bot plays every history fight (all builds) GEN_REPS times with different shuffles; ~20% of runs
+    /// (by run id hash) are marked "test". Env: GEN_OUT dir, GEN_BOT (rollout|beam|greedy), PROBE_SHARD k/N, PROBE_LIMIT.
+    /// </summary>
+    public static async Task<int> Gen()
+    {
+        var all = RunHistoryScenarios.AllFights(RunHistoryScenarios.FindHistoryFiles(Environment.GetEnvironmentVariable("PROBE_HISTORY")), out _);
+        int reps = EnvInt("GEN_REPS", 2), limit = EnvInt("PROBE_LIMIT", int.MaxValue);
+        var shard = (Environment.GetEnvironmentVariable("PROBE_SHARD") ?? "0/1").Split('/').Select(int.Parse).ToArray();
+        string outDir = Environment.GetEnvironmentVariable("GEN_OUT") ?? "gen";
+        Directory.CreateDirectory(outDir);
+        var jobs = all.SelectMany(f => Enumerable.Range(0, reps).Select(r => (f, r))).Where((_, i) => i % shard[1] == shard[0]).Take(limit).ToList();
+        string botName = Environment.GetEnvironmentVariable("GEN_BOT") ?? "rollout";
+        using var gen = new Sts2Sim.Learning.DataGen(Path.Combine(outDir, $"{botName}_{shard[0]}of{shard[1]}.jsonl.gz"));
+        var sw = Stopwatch.StartNew(); int wins = 0;
+        foreach (var (f, rep) in jobs)
+        {
+            ICombatBot bot = botName switch
+            {
+                "rollout" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2),
+                "beam" => new BeamBot(),
+                "greedy" => new BeamBot(width: 1, verify: 0),
+                _ => throw new ArgumentException(botName),
+            };
+            string runId = f.Scenario.Name.Split('@')[0];
+            string split = (Math.Abs(StableHash(runId)) % 5 == 0) ? "test" : "train";
+            var sc = f.Scenario with { Seed = f.Scenario.Seed + "#" + rep };
+            var r = await gen.Record(bot, sc, $"{f.Scenario.Name}#{rep}", split);
+            wins += r.Won ? 1 : 0;
+            if (gen.Combats % 10 == 0) Console.Error.WriteLine($"[gen] {gen.Combats}/{jobs.Count} combats, {gen.Decisions} decisions, won {wins}, failed {gen.Failed}, missing {gen.Missing}, {sw.Elapsed.TotalMinutes:F1} min");
+        }
+        Console.WriteLine($"[gen] done: {gen.Combats} combats, {gen.Decisions} decisions, won {wins}, failed {gen.Failed}, missing {gen.Missing}, {sw.Elapsed.TotalMinutes:F1} min");
+        return 0;
+    }
+
+    static int StableHash(string s) { unchecked { int h = 23; foreach (var c in s) h = h * 31 + c; return h; } }
 
     public static class Counter { public static long N; public static void Hit() => N++; }
 

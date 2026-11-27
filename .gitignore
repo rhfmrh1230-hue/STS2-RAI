@@ -8,3 +8,6 @@ obj/
 __pycache__/
 .venv/
 _userdata/
+# ML artifacts
+*.pt
+*.onnx

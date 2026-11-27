@@ -9,4 +9,7 @@
     <Reference Include="Steamworks.NET"><HintPath>$(GameLib)/Steamworks.NET.dll</HintPath></Reference>
     <Reference Include="JetBrains.Annotations"><HintPath>$(GameLib)/JetBrains.Annotations.dll</HintPath></Reference>
   </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.20.1" />
+  </ItemGroup>
 </Project>
