@@ -103,6 +103,34 @@ Measured with `PROBE_MODE=profile` (phase timers) and `sim/tools/TraceTop` (Even
 - Not done (yet): in-memory cloning of the whole game state — would make restores O(1) but needs copying async turn
   loop state and static singletons.
 
+## Learning (see ml/)
+
+| Piece | Where |
+|---|---|
+| Visible-state encoding + vocab | `Learning/Encoder.cs` (JSON) |
+| Tensors (single source of truth for training and inference) | `Learning/Featurizer.cs` |
+| Imitation data from search bots | `Learning/DataGen.cs`, `tools/gen_data.sh` |
+| Combat PPO self-play | `Learning/SelfPlay.cs`, `ml/ppo.py`, `tools/ppo_loop.sh` |
+| Expert iteration (1-ply honest search targets) | `Learning/QSearch.cs`, `ml/xit_train.py`, `tools/xit_loop.sh` |
+| ONNX inference bots | `Learning/NetBot.cs` (`net`), `SearchBot` (`netsearch`) |
+
+Combat results on held-out history fights (test split): imitation 71.3% → PPO 76.0% → PPO-2 79.6% win
+(rollout search bot 87.0%, human 95.3%). Expert iteration v1 degraded the policy (comparing values at different
+turn phases) and is parked.
+
+## Full runs
+
+`Runs/RunSession.cs` plays an entire run headless (Neow → map → combats/events/rest/shop/treasure → act transitions →
+double boss → The Architect). Out-of-combat decisions go through `IRunPolicy` (`SimpleRunPolicy` rules baseline,
+`NetRunPolicy` learned). Headless specifics: combat rewards are offered explicitly (the real game does it from the
+combat UI), treasure picks the offered relic, card prompts are answered while waiting on game tasks, looping events are
+cut off after 20 choices.
+
+```bash
+PROBE_MODE=run RUN_N=10 RUN_ASC=10 NET_MODEL=combat.onnx RUN_POLICY=simple dotnet $P
+tools/run_ppo_loop.sh WORK combat.onnx vocab.json ITERS      # run-level PPO (return = floor/50 + won)
+```
+
 ## Known gaps
 
 - Real-game validation so far covers one short replay (first turn only, no enemy turn): collect more with
