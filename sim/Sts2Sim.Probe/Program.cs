@@ -114,6 +114,7 @@ static class Modes
                     "greedy" => new BeamBot(width: 1, verify: 0),
                     "beam" => new BeamBot(),
                     "beamwide" => new BeamBot(width: 12, verify: 8, maxNodes: 1500),
+                    "rollout" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2),
                     _ => throw new ArgumentException(bn),
                 };
                 var r = await BotRunner.PlayCombat(bot, f.Scenario);

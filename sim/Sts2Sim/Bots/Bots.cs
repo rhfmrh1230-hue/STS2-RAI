@@ -65,10 +65,12 @@ public sealed class RandomBot(int seed = 0) : ICombatBot
 /// <para>Information leak (documented): card effects that draw/generate mid-turn are resolved by the real RNG during
 /// search, and the enemy turn's own randomness is seen in verification.</para>
 /// </summary>
-public sealed class BeamBot(int width = 6, int maxDepth = 14, int verify = 5, int maxNodes = 600, HeuristicWeights? weights = null) : ICombatBot
+public sealed class BeamBot(int width = 6, int maxDepth = 14, int verify = 5, int maxNodes = 600, HeuristicWeights? weights = null,
+    int rolloutSeeds = 0, int rolloutTurns = 2) : ICombatBot
 {
     readonly HeuristicWeights _w = weights ?? new HeuristicWeights();
-    public string Name => verify > 0 ? $"beam{width}v{verify}" : $"greedy{width}";
+    readonly Random _rng = new(12345);
+    public string Name => verify <= 0 ? $"greedy{width}" : rolloutSeeds > 0 ? $"beam{width}v{verify}r{rolloutSeeds}x{rolloutTurns}" : $"beam{width}v{verify}";
     public long NodesExpanded { get; private set; }
 
     sealed record Line(CombatSnapshot Snap, double Quick, bool CanStop, bool Terminal);
@@ -118,6 +120,30 @@ public sealed class BeamBot(int width = 6, int maxDepth = 14, int verify = 5, in
             return await ContinueFrom(live, stops.OrderByDescending(l => l.Quick).First().Snap, endTurn: false);
         if (verify <= 0) return await ContinueFrom(live, candidates[0].Snap, endTurn: true);
 
+        if (rolloutSeeds > 0)
+        {
+            // Honest look-ahead: for each candidate line, re-randomize hidden info (draw order, monster AI, ...) and
+            // play out a few turns with a fast policy; pick the best average. Then execute it in the real world.
+            CombatSnapshot? bestLine = null;
+            double bestAvg = double.NegativeInfinity;
+            ulong seedBase = (ulong)(s.StepCount * 7919 + 1);
+            foreach (var c in candidates)
+            {
+                double sum = 0;
+                for (int k = 0; k < rolloutSeeds; k++)
+                {
+                    var r = await CombatSession.Restore(c.Snap);
+                    await r.Step(new Reseed(seedBase + (ulong)k));
+                    await r.Step(new EndTurn());
+                    for (int t = 0; t < rolloutTurns && !r.IsOver; t++) await RolloutPolicy.PlayTurn(r, _rng);
+                    sum += Heuristic.AfterEnemyTurn(r, rootPotions, _w);
+                }
+                double avg = sum / rolloutSeeds;
+                if (avg > bestAvg) { bestAvg = avg; bestLine = c.Snap; }
+            }
+            return await ContinueFrom(CombatSession.Live!, bestLine!, endTurn: true);
+        }
+
         CombatSession? bestSession = null;
         double best = double.NegativeInfinity;
         foreach (var c in candidates)
@@ -138,5 +164,29 @@ public sealed class BeamBot(int width = 6, int maxDepth = 14, int verify = 5, in
         var s = IsAt(live, snap) ? live : await CombatSession.Restore(snap);
         if (endTurn && !s.IsOver) await s.Step(new EndTurn());
         return s;
+    }
+}
+
+/// <summary>Fast search-free policy for rollouts: plays cards until none is playable (powers favoured), random targets.</summary>
+public static class RolloutPolicy
+{
+    public static async Task PlayTurn(CombatSession s, Random rng)
+    {
+        for (int i = 0; i < 40 && !s.IsOver; i++)
+        {
+            var legal = s.LegalActions();
+            if (s.Decision == DecisionKind.CardSelect) { await s.Step(legal[rng.Next(legal.Count)]); continue; }
+            var plays = legal.OfType<PlayCard>().ToList();
+            if (plays.Count == 0) break;
+            var hand = s.Player.PlayerCombatState!.Hand.Cards;
+            double total = 0;
+            var weights = plays.Select(p => hand[p.HandIndex].Type == MegaCrit.Sts2.Core.Entities.Cards.CardType.Power ? 3.0 : 1.0).ToArray();
+            foreach (var w in weights) total += w;
+            double x = rng.NextDouble() * total;
+            int pick = 0;
+            for (; pick < plays.Count - 1; pick++) { x -= weights[pick]; if (x <= 0) break; }
+            await s.Step(plays[pick]);
+        }
+        if (!s.IsOver && s.Decision == DecisionKind.Play) await s.Step(new EndTurn());
     }
 }

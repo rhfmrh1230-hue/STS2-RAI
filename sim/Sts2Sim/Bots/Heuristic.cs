@@ -15,6 +15,9 @@ public sealed record HeuristicWeights(
     double EnemyDebuff = 1.0,
     double EnemyBuff = 1.0,
     double PotionCost = 12.0,
+    double PotionCostEliteFactor = 0.6,
+    double PotionCostBossFactor = 0.25,
+    double Star = 1.0,
     double Win = 1000.0,
     double Death = 1000.0);
 
@@ -46,8 +49,10 @@ public static class Heuristic
     {
         if (s.IsOver) return Terminal(s, rootPotions, w);
         var me = s.Player.Creature;
-        int hpAfter = me.CurrentHp - Math.Max(0, IncomingDamage(s) - me.Block);
-        return Score(s, hpAfter, rootPotions, w);
+        int unblocked = Math.Max(0, IncomingDamage(s) - me.Block);
+        int hpAfter = me.CurrentHp - unblocked;
+        if (unblocked > 0 && me.Powers.Any(p => p.Id.Entry == "THE_GAMBIT_POWER")) hpAfter = 0; // dies when damaged
+        return Score(s, hpAfter, rootPotions, w, beforeEnemyTurn: true);
     }
 
     /// <summary>Value after the enemy turn was actually simulated (start of the next player turn).</summary>
@@ -58,11 +63,22 @@ public static class Heuristic
     {
         int used = Math.Max(0, rootPotions - s.Player.Potions.Count());
         return s.Won
-            ? w.Win + s.Player.Creature.CurrentHp * w.Hp - used * w.PotionCost
+            ? w.Win + s.Player.Creature.CurrentHp * w.Hp - used * PotionCost(s, w)
             : -w.Death;
     }
 
-    static double Score(CombatSession s, int hpEstimate, int rootPotions, HeuristicWeights w)
+    /// <summary>Potions are a run resource; spending them is cheaper in fights that matter more.</summary>
+    public static double PotionCost(CombatSession s, HeuristicWeights w) => s.RoomType switch
+    {
+        MegaCrit.Sts2.Core.Rooms.RoomType.Boss => w.PotionCost * w.PotionCostBossFactor,
+        MegaCrit.Sts2.Core.Rooms.RoomType.Elite => w.PotionCost * w.PotionCostEliteFactor,
+        _ => w.PotionCost,
+    };
+
+    /// <summary>Powers whose meaning is "you/they die at a threshold"; handled explicitly, not as generic buffs.</summary>
+    static readonly HashSet<string> SpecialPowers = ["SANDPIT_POWER", "DOOM_POWER", "THE_GAMBIT_POWER"];
+
+    static double Score(CombatSession s, int hpEstimate, int rootPotions, HeuristicWeights w, bool beforeEnemyTurn = false)
     {
         if (hpEstimate <= 0) return -w.Death / 2 + hpEstimate; // dying is catastrophic but rank by how badly
         double v = hpEstimate * w.Hp;
@@ -70,11 +86,21 @@ public static class Heuristic
         if (cs != null)
             foreach (var e in cs.Enemies.Where(e => e.IsAlive))
             {
-                v -= e.CurrentHp * w.EnemyHp + e.Block * w.EnemyBlock + w.EnemyAlive;
+                // Doom kills at end of turn once HP <= doom: count stacked doom as damage already dealt
+                int doom = e.Powers.Where(p => p.Id.Entry == "DOOM_POWER").Sum(p => p.Amount);
+                if (doom >= e.CurrentHp) { v -= 2; continue; }
+                v -= (e.CurrentHp - doom) * w.EnemyHp + e.Block * w.EnemyBlock + w.EnemyAlive;
                 v += PowerTerm(e, buff: -w.EnemyBuff, debuff: w.EnemyDebuff);
+                // Sandpit (The Insatiable): counts down each enemy turn; at 0 the player is eaten
+                foreach (var sp in e.Powers.Where(p => p.Id.Entry == "SANDPIT_POWER"))
+                {
+                    int turnsLeft = beforeEnemyTurn ? sp.Amount - 1 : sp.Amount;
+                    v -= turnsLeft <= 0 ? w.Death : w.Death * 0.5 / (turnsLeft * turnsLeft);
+                }
             }
         v += PowerTerm(s.Player.Creature, buff: w.PlayerBuff, debuff: -w.PlayerDebuff);
-        v -= Math.Max(0, rootPotions - s.Player.Potions.Count()) * w.PotionCost;
+        v -= Math.Max(0, rootPotions - s.Player.Potions.Count()) * PotionCost(s, w);
+        v += (s.Player.PlayerCombatState?.Stars ?? 0) * w.Star;
         return v;
     }
 
@@ -83,6 +109,7 @@ public static class Heuristic
         double v = 0;
         foreach (var p in c.Powers)
         {
+            if (SpecialPowers.Contains(p.Id.Entry)) continue;
             double mag = Math.Clamp(Math.Abs(p.Amount), 1, 10);
             v += p.Type switch { PowerType.Buff => buff * mag, PowerType.Debuff => debuff * mag, _ => 0 };
         }

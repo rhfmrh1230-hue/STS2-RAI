@@ -8,6 +8,7 @@ using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Entities.Potions;
+using MegaCrit.Sts2.Core.Entities.Rngs;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Models;
@@ -34,6 +35,13 @@ public sealed record Choose(ImmutableArray<int> Indices) : SimAction
 {
     public override string ToString() => $"Choose([{string.Join(",", Indices)}])";
 }
+
+/// <summary>
+/// Determinization: re-randomize hidden information (draw pile order and all combat RNG streams: shuffles, generated
+/// cards, monster AI, random targets, ...) from <paramref name="Seed"/>. Used before look-ahead so search cannot exploit
+/// the real future. Recorded like any action, so snapshots containing it restore exactly.
+/// </summary>
+public sealed record Reseed(ulong Seed) : SimAction;
 
 public enum DecisionKind { Play, CardSelect, CombatOver }
 
@@ -75,6 +83,7 @@ public sealed class CombatSession
     public bool IsOver => Decision == DecisionKind.CombatOver;
     public bool Won => IsOver && Player.Creature.IsAlive;
     public int StepCount => Snapshot.Actions.Count;
+    public RoomType RoomType { get; private set; }
 
     /// <summary>Safety limits so a broken policy or game state can't hang a worker.</summary>
     public static int MaxTurns = 80, MaxSpins = 200_000, MaxActionsPerTurn = 200;
@@ -158,6 +167,7 @@ public sealed class CombatSession
         var session = new CombatSession(new CombatSnapshot(baseRun, encounterId, []), run, selector, scope);
         Live = session;
         var encounter = ModelDb.AllEncounters.First(e => e.Id.Entry == encounterId).ToMutable();
+        session.RoomType = encounter.RoomType;
         await RunManager.Instance.EnterRoomDebug(encounter.RoomType, model: encounter, showTransition: false);
         await session.AdvanceToDecision();
         return session;
@@ -215,6 +225,10 @@ public sealed class CombatSession
                 potion.EnqueueManualUse(target);
                 break;
             }
+            case Reseed rs:
+                if (Decision != DecisionKind.Play) throw new InvalidOperationException($"{rs} but decision is {Decision}");
+                ApplyReseed(rs.Seed);
+                break;
             case EndTurn:
                 RequirePlay(action);
                 RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(new EndPlayerTurnAction(Player, Player.PlayerCombatState!.TurnNumber));
@@ -233,6 +247,23 @@ public sealed class CombatSession
         if (turn != _turnOfLastAction) { _turnOfLastAction = turn; _actionsThisTurn = 0; }
         if (++_actionsThisTurn > MaxActionsPerTurn)
             throw new SimStuckException($"more than {MaxActionsPerTurn} actions in turn {turn}: {Describe()} last=[{string.Join("; ", Snapshot.Actions.TakeLast(6))}]");
+    }
+
+    static readonly RunRngType[] CombatRngs =
+    [
+        RunRngType.Shuffle, RunRngType.CombatCardGeneration, RunRngType.CombatPotionGeneration, RunRngType.CombatCardSelection,
+        RunRngType.CombatEnergyCosts, RunRngType.CombatTargets, RunRngType.MonsterAi, RunRngType.Niche, RunRngType.CombatOrbs,
+    ];
+    static readonly System.Reflection.FieldInfo PileCards =
+        typeof(CardPile).GetField("_cards", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+    void ApplyReseed(ulong seed)
+    {
+        foreach (var t in CombatRngs)
+            Run.Rng.MockRng(t, unchecked(seed * 0x9E3779B97F4A7C15UL + (ulong)t * 0xBF58476D1CE4E5B9UL + 1));
+        // Draw-pile order is hidden. (Approximation: cards placed at a known position by effects are also shuffled.)
+        var draw = (List<CardModel>)PileCards.GetValue(Player.PlayerCombatState!.DrawPile)!;
+        Run.Rng.Shuffle.Shuffle(draw);
     }
 
     Creature? FindTarget(uint? id) =>
