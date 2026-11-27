@@ -131,6 +131,17 @@ PROBE_MODE=run RUN_N=10 RUN_ASC=10 NET_MODEL=combat.onnx RUN_POLICY=simple dotne
 tools/run_ppo_loop.sh WORK combat.onnx vocab.json ITERS      # run-level PPO (return = floor/50 + won)
 ```
 
+### Full-run results (greedy eval)
+
+| Policy (out-of-combat / combat) | Asc | Runs | Avg floor | Reach act 2 | Reach act 3 | Wins |
+|---|---|---|---|---|---|---|
+| rules baseline / PPO-2 combat | 10 | 280 | 8.44 | 0.4% | 0% | 0 |
+| run-PPO 60 iters / PPO-2 combat | 10 | 280 | 13.67 | 6.8% | 0% | 0 |
+| joint run+combat PPO, iter 40 | 10 | 700 | 14.89 | 11.7% | 0.1% | 0 |
+| joint run+combat PPO, iter 40 | 0 | 700 | 20.69 | 42.3% | 1.3% | 0 |
+
+Deaths are now dominated by act-1 elites and the act-1 boss; combat strength in those fights is the bottleneck.
+
 ## Known gaps
 
 - Real-game validation so far covers one short replay (first turn only, no enemy turn): collect more with
