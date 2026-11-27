@@ -355,20 +355,29 @@ static class Modes
         using var runModel = runModelPath is { Length: > 0 } ? new Sts2Sim.Runs.RunModel(runModelPath) : null;
         double temp = double.Parse(Environment.GetEnvironmentVariable("RUN_T") ?? "1", System.Globalization.CultureInfo.InvariantCulture);
         string? outDir = Environment.GetEnvironmentVariable("SP_OUT");
-        StreamWriter? rec = null;
+        StreamWriter? rec = null, combatRec = null;
+        double combatT = double.Parse(Environment.GetEnvironmentVariable("COMBAT_T") ?? "0", System.Globalization.CultureInfo.InvariantCulture);
         if (outDir != null)
         {
             Directory.CreateDirectory(outDir);
             rec = new StreamWriter(new System.IO.Compression.GZipStream(File.Create(Path.Combine(outDir, $"runs_{iter}_{shard[0]}.jsonl.gz")), System.IO.Compression.CompressionLevel.Fastest));
+            if (combatT > 0)
+            {
+                Directory.CreateDirectory(Path.Combine(outDir, "combat"));
+                combatRec = new StreamWriter(new System.IO.Compression.GZipStream(File.Create(Path.Combine(outDir, "combat", $"combat_{iter}_{shard[0]}.jsonl.gz")), System.IO.Compression.CompressionLevel.Fastest));
+            }
         }
         for (int i = 0; i < n; i++)
         {
             int gi = i * shard[1] + shard[0];
             string ch = Environment.GetEnvironmentVariable("RUN_CHAR") ?? chars[gi % chars.Count];
             Sts2Sim.Runs.NetRunPolicy? netPolicy = null;
+            ICombatBot combatBot = combatRec != null
+                ? new Sts2Sim.Learning.RecordingNetBot(model, combatRec, combatT, iter * 100003 + gi, $"run{iter}_{gi}")
+                : new Sts2Sim.Learning.NetBot(model);
             Sts2Sim.Runs.IRunPolicy policy = policyName == "net"
-                ? netPolicy = new Sts2Sim.Runs.NetRunPolicy(new Sts2Sim.Learning.NetBot(model), runModel, temp, iter * 100003 + gi)
-                : new Sts2Sim.Runs.SimpleRunPolicy(new Sts2Sim.Learning.NetBot(model), gi);
+                ? netPolicy = new Sts2Sim.Runs.NetRunPolicy(combatBot, runModel, temp, iter * 100003 + gi)
+                : new Sts2Sim.Runs.SimpleRunPolicy(combatBot, gi);
             var rs = Sts2Sim.Runs.RunSession.Create(ch, asc, $"RUN{iter}_{gi}", policy);
             rs.Verbose = Environment.GetEnvironmentVariable("RUN_VERBOSE") == "1";
             if (Environment.GetEnvironmentVariable("RUN_GODMODE") == "1") // flow testing only: reach late acts
@@ -384,6 +393,7 @@ static class Modes
             if (r.Error != null) foreach (var t in rs.Trace.TakeLast(12)) Console.WriteLine("   | " + t);
         }
         rec?.Dispose();
+        combatRec?.Dispose();
         return 0;
     }
 

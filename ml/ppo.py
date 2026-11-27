@@ -36,6 +36,19 @@ def main():
     won = np.asarray(sp["won"], dtype=np.float32)
     hpf = np.asarray(sp["hpfrac"], dtype=np.float32)
     ret = won * (1 + args.hp_w * hpf)
+    if "rstep" in sp:  # immediate rewards (potion costs): add the rest of the combat's costs from each decision on
+        r = np.asarray(sp["rstep"], np.float32)
+        combat = np.asarray(sp["combat"]); step = np.asarray(sp["step"])
+        order = np.lexsort((step, combat))
+        future = np.zeros(n, np.float32)
+        acc, prev_c = 0.0, None
+        for k in range(n - 1, -1, -1):
+            i = order[k]
+            if combat[i] != prev_c:
+                acc, prev_c = 0.0, combat[i]
+            acc += r[i]
+            future[i] = acc
+        ret = ret + future
 
     # behaviour-policy baseline (value heads of the network that generated the data)
     net.eval()

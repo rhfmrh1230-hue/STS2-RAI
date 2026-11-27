@@ -86,3 +86,67 @@ public sealed class SelfPlay(OnnxModel model, string outPath, double temperature
 
     public void Dispose() => _out.Dispose();
 }
+
+/// <summary>
+/// Combat bot for joint run+combat training: samples from the combat net and records every decision (state, choice,
+/// behaviour log-prob, immediate potion cost) in the SelfPlay line format; each combat is written when it ends.
+/// </summary>
+public sealed class RecordingNetBot(OnnxModel model, StreamWriter output, double temperature = 1.0, int seed = 0, string tag = "run") : ICombatBot
+{
+    readonly Random _rng = new(seed);
+    readonly List<string> _lines = [];
+    CombatSession? _current;
+    int _hp0, _combatNo;
+    public string Name => "netrec";
+    public int Combats, Decisions;
+
+    public async Task<CombatSession> PlayTurn(CombatSession s)
+    {
+        if (!ReferenceEquals(s, _current)) { _current = s; _lines.Clear(); _hp0 = s.Player.Creature.CurrentHp; }
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        for (int guard = 0; guard < 200 && !s.IsOver; guard++)
+        {
+            var cands = s.LegalActions();
+            using var ms = new MemoryStream();
+            using (var w = new Utf8JsonWriter(ms)) Encoder.WriteState(w, s, cands);
+            string stateJson = Encoding.UTF8.GetString(ms.ToArray());
+            using var doc = JsonDocument.Parse(stateJson);
+            var x = new Featurizer.Sample();
+            SimAction a;
+            if (!Featurizer.Fill(doc.RootElement, x)) a = cands.FirstOrDefault(c => c is EndTurn) ?? cands[0];
+            else
+            {
+                var logits = model.Run(x).Logits;
+                int n = Math.Min(cands.Count, Featurizer.Cands);
+                double max = double.NegativeInfinity;
+                for (int i = 0; i < n; i++) max = Math.Max(max, logits[i] / temperature);
+                var p = new double[n];
+                double sum = 0;
+                for (int i = 0; i < n; i++) { p[i] = Math.Exp(logits[i] / temperature - max); sum += p[i]; }
+                double u = _rng.NextDouble() * sum;
+                int k = 0;
+                for (; k < n - 1; k++) { u -= p[k]; if (u <= 0) break; }
+                a = cands[k];
+                double r = Reward.Immediate(s, a);
+                _lines.Add($"\"a\":{k},\"lp\":{Math.Log(p[k] / sum).ToString("R", inv)},\"r\":{r.ToString("R", inv)},\"s\":{stateJson}");
+            }
+            await s.Step(a);
+            if (a is EndTurn) break;
+        }
+        if (s.IsOver) Finish(s);
+        return s;
+    }
+
+    void Finish(CombatSession s)
+    {
+        bool won = s.Won;
+        int hpEnd = won ? s.Player.Creature.CurrentHp : 0;
+        string cid = $"{tag}#{seed}.{_combatNo++}";
+        var head = $"{{\"cid\":{JsonSerializer.Serialize(cid)},\"split\":\"train\",\"won\":{(won ? 1 : 0)},\"hp0\":{_hp0},\"hpEnd\":{hpEnd},\"maxHp\":{s.Player.Creature.MaxHp},\"n\":{_lines.Count},";
+        for (int i = 0; i < _lines.Count; i++) output.WriteLine(head + $"\"t\":{i}," + _lines[i] + "}");
+        output.Flush();
+        Combats++; Decisions += _lines.Count;
+        _lines.Clear();
+        _current = null;
+    }
+}
