@@ -14,6 +14,7 @@ return HeadlessLoop.Run(async () =>
         "bench" => await Modes.Bench(),
         "sweep" => await Modes.Sweep(),
         "snapshot" => await Modes.SnapshotTest(),
+        "replay" => await Modes.Replay(),
         var m => throw new ArgumentException($"unknown PROBE_MODE {m}"),
     };
 });
@@ -56,6 +57,34 @@ static class Modes
             checksums?.Add(s.Checksum());
         }
         return s;
+    }
+
+    /// <summary>Validate the simulator against real-game replays (.mcr). PROBE_REPLAY = file or directory.</summary>
+    public static async Task<int> Replay()
+    {
+        var path = Environment.GetEnvironmentVariable("PROBE_REPLAY") ?? throw new ArgumentException("set PROBE_REPLAY");
+        var files = Directory.Exists(path) ? Directory.GetFiles(path, "*.mcr").OrderBy(f => f).ToArray() : [path];
+        int bad = 0;
+        foreach (var f in files)
+        {
+            var bytes = File.ReadAllBytes(f);
+            var info = ReplayRunner.Describe(ReplayRunner.Read(bytes));
+            Console.WriteLine($"[replay] {Path.GetFileName(f)}: game {info.Version} ({info.GitCommit}) {info.Character} A{info.Ascension} " +
+                $"events={info.Events} [{string.Join(" ", info.EventTypes.Select(kv => $"{kv.Key}:{kv.Value}"))}] recordedChecksums={info.RecordedChecksums}");
+            var raw = ReplayRunner.Read(bytes);
+            foreach (var ev in raw.events) Console.WriteLine($"    event {ev.eventType} player={ev.playerId} action={ev.action} hook={ev.hookId} actionId={ev.actionId} choice={ev.choiceId} result={ev.playerChoiceResult}");
+            foreach (var c in raw.checksumData) Console.WriteLine($"    recorded checksum id={c.checksumData.id} ctx='{c.context}'");
+            Console.WriteLine($"    nextActionId={raw.nextActionId} nextChecksumId={raw.nextChecksumId} nextHookId={raw.nextHookId} choiceIds=[{string.Join(",", raw.choiceIds)}] preFinishedRoom={raw.serializableRun.PreFinishedRoom != null}");
+            var r = await ReplayRunner.Run(bytes);
+            Console.WriteLine($"  modelHashMatches={r.ModelHashMatches} applied={r.EventsApplied}/{info.Events} checksumsGenerated={r.ChecksumsGenerated.Count} " +
+                $"DIVERGENCES={r.Divergences.Count} otherErrors={r.OtherErrors.Count} combatOver={r.CombatOver}");
+            Console.WriteLine($"  final: {r.FinalState}");
+            foreach (var c in r.ChecksumsGenerated) Console.WriteLine($"    generated {c}");
+            foreach (var d in r.Divergences.Take(2)) Console.WriteLine("  --- divergence ---\n" + string.Join("\n", d.Split('\n').Take(60)));
+            foreach (var e in r.OtherErrors.Take(5)) Console.WriteLine("  error: " + string.Join(" | ", e.Split('\n').Take(4)));
+            if (r.Divergences.Count > 0 || r.OtherErrors.Count > 0) bad++;
+        }
+        return bad == 0 ? 0 : 1;
     }
 
     public static async Task<int> One()

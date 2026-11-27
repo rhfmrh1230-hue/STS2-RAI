@@ -10,6 +10,7 @@ Verified on game **v0.111.1** (2026-11-13 build):
 | Coverage sweep: 5 characters × 85 encounters × 3 seeds, random +15-card decks, 3 random potions | 1275/1275 combats completed, 0 game errors |
 | Snapshot fidelity: restore random prefixes, compare game checksum after every later action + outcome | 150 combats / 600 restores, 0 mismatches |
 | Determinism (same base + same actions) | identical game checksums (`NetFullCombatState`, the multiplayer desync hash) |
+| **Real game**: replay a recorded combat (`latest.mcr`) and let the game's `ChecksumTracker` compare | 1 replay (Regent A10 vs Vantom, incl. a card choice): 4/4 checksums match, 0 divergences |
 | Cost (1 thread, unoptimized) | ~0.6 ms/action; restore ≈ 4 ms + 0.35 ms per replayed action |
 
 ## Layout
@@ -23,7 +24,10 @@ sim/
     FakeNatives.cs    managed Godot String/StringName/NodePath natives
     GameShim.cs       patches for non-gameplay subsystems (saves, loc text, speech bubbles)
     HeadlessLoop.cs   single-threaded SynchronizationContext (Godot main-thread stand-in)
-  Sts2Sim.Probe/      test driver: one | bench | sweep | snapshot
+    ReplayRunner.cs   plays real-game .mcr replays; game compares its checksums with the recorded ones
+  Sts2Sim.Probe/      test driver: one | bench | sweep | snapshot | replay
+tools/
+  collect_replays.py  keeps a copy of every latest.mcr the game writes (run while playing)
 ```
 
 ## API
@@ -72,11 +76,23 @@ PROBE_MODE=one PROBE_CHAR=REGENT PROBE_ENC=QUEEN_BOSS dotnet $P       # one logg
 PROBE_MODE=bench dotnet $P                                            # throughput
 PROBE_MODE=sweep PROBE_REPS=3 PROBE_POTIONS=3 dotnet $P               # coverage (exit 1 on any failure/error)
 PROBE_MODE=snapshot PROBE_N=150 PROBE_POTIONS=3 dotnet $P             # restore fidelity
+PROBE_MODE=replay PROBE_REPLAY=../_userdata/replays dotnet $P         # vs real game (exit 1 on divergence)
 ```
+
+### Validating against the real game
+
+The game writes `profile*/replays/latest.mcr` (initial run state + every action/choice + the checksum of the full
+combat state after each action) at the end of every combat. Keep `python3 tools/collect_replays.py` running while
+playing; every combat lands in `_userdata/replays/`, then run the `replay` mode. Replays must come from the same game
+build as `_gamelib/` (the runner reports `modelHashMatches`).
+
+Note: in NonInteractive/Test mode the game's executor skips its post-action checksum hook and `ChecksumTracker` is
+disabled; `ReplayRunner` re-enables both so the comparison happens at the same points as in the real game.
 `PROBE_VERBOSE=1` prints game logs.
 
 ## Known gaps
 
-- Not yet validated against the **real game** (next: replay `profile*/replays/latest.mcr` and compare checksums).
+- Real-game validation so far covers one short replay (first turn only, no enemy turn): collect more with
+  `tools/collect_replays.py`.
 - Out-of-combat (map, rewards, events, shops, rest sites) not yet driven.
 - Performance not yet profiled (log-string formatting, hook iteration and async overhead are suspects).

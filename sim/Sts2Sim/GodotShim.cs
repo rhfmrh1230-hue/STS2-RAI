@@ -130,6 +130,8 @@ public static class GodotShim
 
     /// <summary>Game error logs (PrintErr), grouped by first line + first game stack frame.</summary>
     public static readonly Dictionary<string, int> Errors = new();
+    /// <summary>Full text of every game error log, in order (capped).</summary>
+    public static readonly List<string> ErrorLog = new();
 
     static bool PrintPrefix(MethodBase __originalMethod, object[] __args)
     {
@@ -141,7 +143,11 @@ public static class GodotShim
             if (key.Length > 160) key = key[..160];
             var frame = lines.Skip(1).FirstOrDefault(l => l.Contains("MegaCrit") && !l.Contains("Logging") && !l.Contains("TaskHelper"))?.Trim();
             key += " @ " + frame;
-            lock (Errors) Errors[key] = Errors.GetValueOrDefault(key) + 1;
+            lock (Errors)
+            {
+                Errors[key] = Errors.GetValueOrDefault(key) + 1;
+                if (ErrorLog.Count < 10_000) ErrorLog.Add(text);
+            }
         }
         if (Verbose)
         {

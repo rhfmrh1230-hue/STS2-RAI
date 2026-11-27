@@ -151,7 +151,7 @@ public sealed class CombatSession
     /// <summary>The single live session (game state is global); replaced whenever a new one starts.</summary>
     public static CombatSession? Live { get; private set; }
 
-    static void ResetGlobals()
+    internal static void ResetGlobals()
     {
         Live?.Cleanup();
         Live = null;
