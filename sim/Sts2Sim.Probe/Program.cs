@@ -340,19 +340,36 @@ static class Modes
         return 0;
     }
 
-    /// <summary>Full runs. Env: RUN_N, RUN_CHAR (or random), RUN_ASC, NET_MODEL (combat policy), RUN_VERBOSE, PROBE_SHARD.</summary>
+    /// <summary>
+    /// Full runs. Env: RUN_N, RUN_CHAR (or cycle), RUN_ASC, NET_MODEL (combat), RUN_POLICY simple|net, RUN_MODEL (run net onnx,
+    /// optional), RUN_T (sampling temperature; 0 = greedy), SP_OUT (record decisions for PPO), SP_ITER, RUN_VERBOSE, PROBE_SHARD.
+    /// </summary>
     public static async Task<int> RunMode()
     {
-        int n = EnvInt("RUN_N", 3), asc = EnvInt("RUN_ASC", 10);
+        int n = EnvInt("RUN_N", 3), asc = EnvInt("RUN_ASC", 10), iter = EnvInt("SP_ITER", 0);
         var shard = (Environment.GetEnvironmentVariable("PROBE_SHARD") ?? "0/1").Split('/').Select(int.Parse).ToArray();
         var chars = ModelDb.AllCharacters.Select(c => c.Id.Entry).ToList();
         var model = NetModel();
+        string policyName = Environment.GetEnvironmentVariable("RUN_POLICY") ?? "simple";
+        var runModelPath = Environment.GetEnvironmentVariable("RUN_MODEL");
+        using var runModel = runModelPath is { Length: > 0 } ? new Sts2Sim.Runs.RunModel(runModelPath) : null;
+        double temp = double.Parse(Environment.GetEnvironmentVariable("RUN_T") ?? "1", System.Globalization.CultureInfo.InvariantCulture);
+        string? outDir = Environment.GetEnvironmentVariable("SP_OUT");
+        StreamWriter? rec = null;
+        if (outDir != null)
+        {
+            Directory.CreateDirectory(outDir);
+            rec = new StreamWriter(new System.IO.Compression.GZipStream(File.Create(Path.Combine(outDir, $"runs_{iter}_{shard[0]}.jsonl.gz")), System.IO.Compression.CompressionLevel.Fastest));
+        }
         for (int i = 0; i < n; i++)
         {
             int gi = i * shard[1] + shard[0];
             string ch = Environment.GetEnvironmentVariable("RUN_CHAR") ?? chars[gi % chars.Count];
-            var policy = new Sts2Sim.Runs.SimpleRunPolicy(new Sts2Sim.Learning.NetBot(model), gi);
-            var rs = Sts2Sim.Runs.RunSession.Create(ch, asc, $"RUN{gi}", policy);
+            Sts2Sim.Runs.NetRunPolicy? netPolicy = null;
+            Sts2Sim.Runs.IRunPolicy policy = policyName == "net"
+                ? netPolicy = new Sts2Sim.Runs.NetRunPolicy(new Sts2Sim.Learning.NetBot(model), runModel, temp, iter * 100003 + gi)
+                : new Sts2Sim.Runs.SimpleRunPolicy(new Sts2Sim.Learning.NetBot(model), gi);
+            var rs = Sts2Sim.Runs.RunSession.Create(ch, asc, $"RUN{iter}_{gi}", policy);
             rs.Verbose = Environment.GetEnvironmentVariable("RUN_VERBOSE") == "1";
             if (Environment.GetEnvironmentVariable("RUN_GODMODE") == "1") // flow testing only: reach late acts
             {
@@ -361,9 +378,12 @@ static class Modes
             }
             var r = await rs.Play();
             rs.Dispose();
-            Console.WriteLine("RUNRESULT " + System.Text.Json.JsonSerializer.Serialize(new { run = gi, character = ch, r.Won, r.Floor, r.Act, r.Hp, r.MaxHp, r.Combats, r.CombatsWon, r.KilledBy, r.Error, ms = Math.Round(r.Ms), r.Gold, r.DeckSize }));
+            if (rec != null && netPolicy != null && r.Error == null) netPolicy.Flush(rec, r, $"{iter}_{gi}");
+            netPolicy?.Records.Clear();
+            Console.WriteLine("RUNRESULT " + System.Text.Json.JsonSerializer.Serialize(new { run = gi, character = ch, policy = policyName, r.Won, r.Floor, r.Act, r.Hp, r.MaxHp, r.Combats, r.CombatsWon, r.KilledBy, r.Error, ms = Math.Round(r.Ms), r.Gold, r.DeckSize }));
             if (r.Error != null) foreach (var t in rs.Trace.TakeLast(12)) Console.WriteLine("   | " + t);
         }
+        rec?.Dispose();
         return 0;
     }
 

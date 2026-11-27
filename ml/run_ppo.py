@@ -1,0 +1,161 @@
+"""Run-level (out-of-combat) policy/value net and its PPO update.
+
+Tensors come straight from the C# RunFeatures (sim/Sts2Sim/Runs/RunLearning.cs); token layout must match it.
+Return per run: floor_reached/50 + won. Every decision in a run gets that return; advantage = return - V(s).
+
+usage:
+  python ml/run_ppo.py init  --vocab VOCAB --out MODEL_PT
+  python ml/run_ppo.py update --data DIR --vocab VOCAB --init MODEL_PT --out MODEL_PT
+  python ml/run_ppo.py export --vocab VOCAB --init MODEL_PT --out MODEL_ONNX
+"""
+import argparse
+import glob
+import gzip
+import json
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+G, DECK, RELICS, POTIONS, CANDS, CANDF = 24, 64, 40, 5, 32, 8
+NAMES = ["g", "ch", "deck_c", "deck_n", "relics", "potions", "cand_tok", "cand_f", "cand_mask"]
+SHAPES = {"g": (G,), "ch": (1,), "deck_c": (DECK,), "deck_n": (DECK, 2), "relics": (RELICS,), "potions": (POTIONS,),
+          "cand_tok": (CANDS,), "cand_f": (CANDS, CANDF), "cand_mask": (CANDS,)}
+INTS = {"ch", "deck_c", "relics", "potions", "cand_tok"}
+
+
+def token_count(vocab):
+    relic_base = len(vocab["cards"]) + 1
+    potion_base = relic_base + len(vocab["relics"]) + 1
+    room_base = potion_base + len(vocab["potions"]) + 1
+    event_base = room_base + 16 + 32 + 16
+    return event_base + 2048 + 1
+
+
+def mlp(i, h, o, n=2, drop=0.1):
+    layers, d = [], i
+    for _ in range(n - 1):
+        layers += [nn.Linear(d, h), nn.GELU(), nn.Dropout(drop)]
+        d = h
+    layers.append(nn.Linear(d, o))
+    return nn.Sequential(*layers)
+
+
+class RunNet(nn.Module):
+    def __init__(self, vocab, d=128):
+        super().__init__()
+        self.tok = nn.Embedding(token_count(vocab), 48, padding_idx=0)
+        self.char = nn.Embedding(len(vocab["characters"]) + 1, 8)
+        state_in = G + 8 + 96 + 48 + 48
+        self.norm = nn.LayerNorm(state_in)
+        self.state = mlp(state_in, 2 * d, 2 * d, n=3)
+        self.cand = mlp(48 + CANDF, d, d)
+        self.score = mlp(2 * d + d, d, 1)
+        self.value = mlp(2 * d, d, 1, drop=0.2)
+
+    def forward(self, g, ch, deck_c, deck_n, relics, potions, cand_tok, cand_f, cand_mask):
+        de = self.tok(deck_c)                                              # B,D,48
+        deck = torch.cat([(de * deck_n[..., :1]).sum(1), (de * deck_n[..., 1:]).sum(1)], -1)
+        s = torch.cat([g, self.char(ch[:, 0]), deck, self.tok(relics).sum(1), self.tok(potions).sum(1)], -1)
+        s = self.state(self.norm(s))
+        c = self.cand(torch.cat([self.tok(cand_tok), cand_f], -1))
+        logits = self.score(torch.cat([s.unsqueeze(1).expand(-1, c.shape[1], -1), c], -1)).squeeze(-1)
+        logits = logits.masked_fill(cand_mask <= 0, -1e9)
+        return logits, self.value(s).squeeze(-1)
+
+
+def load(paths):
+    cols = {n: [] for n in NAMES}
+    a, lp, ret, run, won = [], [], [], [], []
+    for p in paths:
+        with gzip.open(p, "rt") as f:
+            for line in f:
+                r = json.loads(line)
+                for n in NAMES:
+                    cols[n].append(r[n])
+                a.append(r["a"]); lp.append(r["lp"]); ret.append(r["ret"]); run.append(r["run"]); won.append(r["won"])
+    out = {n: np.asarray(cols[n], dtype=np.int64 if n in INTS else np.float32).reshape((-1,) + SHAPES[n]) for n in NAMES}
+    out["a"] = np.asarray(a, np.int64); out["lp"] = np.asarray(lp, np.float32); out["ret"] = np.asarray(ret, np.float32)
+    out["won"] = np.asarray(won, np.float32)
+    _, out["run_idx"] = np.unique(np.asarray(run), return_inverse=True)
+    return out
+
+
+def batch(d, idx, device):
+    return [torch.from_numpy(d[n][idx]).to(device) for n in NAMES]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd"); ap.add_argument("--vocab", required=True)
+    ap.add_argument("--data"); ap.add_argument("--init"); ap.add_argument("--out", required=True)
+    ap.add_argument("--epochs", type=int, default=4); ap.add_argument("--bs", type=int, default=512)
+    ap.add_argument("--lr", type=float, default=3e-4); ap.add_argument("--clip", type=float, default=0.2)
+    ap.add_argument("--ent", type=float, default=0.01); ap.add_argument("--vw", type=float, default=0.5)
+    ap.add_argument("--max_kl", type=float, default=0.05)
+    args = ap.parse_args()
+    vocab = json.load(open(args.vocab))
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    net = RunNet(vocab).to(device)
+    if args.init:
+        net.load_state_dict(torch.load(args.init, map_location=device))
+
+    if args.cmd == "init":
+        torch.save(net.state_dict(), args.out)
+        return
+    if args.cmd == "export":
+        net.eval().cpu()
+        dummy = [torch.zeros((2,) + SHAPES[n], dtype=torch.int64 if n in INTS else torch.float32) for n in NAMES]
+        dummy[NAMES.index("cand_mask")][:, :2] = 1
+        torch.onnx.export(net, tuple(dummy), args.out, input_names=NAMES, output_names=["logits", "value"],
+                          dynamic_axes={n: {0: "batch"} for n in NAMES + ["logits", "value"]}, opset_version=17, dynamo=False)
+        return
+
+    d = load(sorted(glob.glob(args.data + "/*.jsonl.gz")))
+    n = len(d["a"])
+    net.eval()
+    base = np.zeros(n, np.float32)
+    with torch.no_grad():
+        for i in range(0, n, 4096):
+            idx = np.arange(i, min(n, i + 4096))
+            _, v = net(*batch(d, idx, device))
+            base[idx] = v.cpu().numpy()
+    adv = d["ret"] - base
+    adv = (adv - adv.mean()) / (adv.std() + 1e-6)
+    opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=0.01)
+    rng = np.random.default_rng()
+    runs = d["run_idx"].max() + 1
+    first = np.zeros(runs, bool)
+    stats = {"decisions": n, "runs": int(runs), "mean_return": float(np.mean([d["ret"][d["run_idx"] == k][0] for k in range(runs)])),
+             "win_rate": float(np.mean([d["won"][d["run_idx"] == k][0] for k in range(runs)])), "value_mae_before": float(np.abs(d["ret"] - base).mean())}
+    net.train()
+    for ep in range(args.epochs):
+        perm = rng.permutation(n)
+        kls, pls, vls, ents = [], [], [], []
+        for i in range(0, n, args.bs):
+            idx = np.sort(perm[i:i + args.bs])
+            logits, v = net(*batch(d, idx, device))
+            logp_all = F.log_softmax(logits, -1)
+            a = torch.from_numpy(d["a"][idx]).to(device)
+            logp = logp_all.gather(1, a.unsqueeze(1)).squeeze(1)
+            old = torch.from_numpy(d["lp"][idx]).to(device)
+            ratio = torch.exp(logp - old)
+            A = torch.from_numpy(adv[idx]).to(device)
+            pl = -torch.min(ratio * A, torch.clamp(ratio, 1 - args.clip, 1 + args.clip) * A).mean()
+            ent = -(logp_all.exp() * logp_all.clamp(min=-30)).sum(-1).mean()
+            vl = F.mse_loss(v, torch.from_numpy(d["ret"][idx]).to(device))
+            loss = pl + args.vw * vl - args.ent * ent
+            opt.zero_grad(set_to_none=True); loss.backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5); opt.step()
+            kls.append(float((old - logp).mean())); pls.append(pl.item()); vls.append(vl.item()); ents.append(ent.item())
+        stats[f"epoch{ep + 1}"] = {"kl": float(np.mean(kls)), "value": float(np.mean(vls)), "entropy": float(np.mean(ents))}
+        if np.mean(kls) > args.max_kl:
+            stats["early_stop"] = ep + 1
+            break
+    torch.save(net.state_dict(), args.out)
+    print(json.dumps(stats))
+
+
+if __name__ == "__main__":
+    main()
