@@ -9,6 +9,9 @@ public static class GameShim
     /// <summary>When true, RunManager.SetUpTest skips new-run initialization (used when loading a saved run).</summary>
     public static bool SkipNewRunInit;
 
+    /// <summary>Set when the game calls RunManager.WinRun (victory ends the run by killing the player afterwards).</summary>
+    public static bool RunWon;
+
     public static void Install()
     {
         var h = new Harmony("sts2rai.gameshim");
@@ -25,6 +28,8 @@ public static class GameShim
         h.Patch(AccessTools.Method(clh, "GetValue"), prefix: P(nameof(NullStringPrefix)));
 
         h.Patch(AccessTools.Method(asm.GetType("MegaCrit.Sts2.Core.Runs.RunManager", true), "InitializeNewRun"), prefix: P(nameof(NewRunInitPrefix)));
+
+        h.Patch(AccessTools.Method(asm.GetType("MegaCrit.Sts2.Core.Runs.RunManager", true), "WinRun"), prefix: P(nameof(WinRunPrefix)));
 
         // Speech bubbles: pure VFX, returns a node (null = none shown).
         h.Patch(AccessTools.Method(asm.GetType("MegaCrit.Sts2.Core.Commands.TalkCmd", true), "Play"), prefix: P(nameof(NullObjectPrefix)));
@@ -68,6 +73,7 @@ public static class GameShim
     static HarmonyMethod P(string name) => new(typeof(GameShim).GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic));
 
     static bool SkipPrefix() => false;
+    static bool WinRunPrefix() { RunWon = true; return true; }
 
     static bool NoMapPointPrefix(MegaCrit.Sts2.Core.Models.RelicModel __instance, ref Task __result)
     {

@@ -26,6 +26,7 @@ return HeadlessLoop.Run(async () =>
         "featurize" => Modes.Featurize(),
         "selfplay" => await Modes.SelfPlayMode(),
         "xit" => await Modes.XitMode(),
+        "run" => await Modes.RunMode(),
         var m => throw new ArgumentException($"unknown PROBE_MODE {m}"),
     };
 });
@@ -336,6 +337,33 @@ static class Modes
             wins += r.Won ? 1 : 0;
         }
         Console.WriteLine($"[xit] iter {iter} shard {shard[0]}: {sp.Combats} combats, {sp.Decisions} decisions, won {wins}, failed {sp.Failed}, restores {sp.Restores}, {sw.Elapsed.TotalSeconds:F0}s");
+        return 0;
+    }
+
+    /// <summary>Full runs. Env: RUN_N, RUN_CHAR (or random), RUN_ASC, NET_MODEL (combat policy), RUN_VERBOSE, PROBE_SHARD.</summary>
+    public static async Task<int> RunMode()
+    {
+        int n = EnvInt("RUN_N", 3), asc = EnvInt("RUN_ASC", 10);
+        var shard = (Environment.GetEnvironmentVariable("PROBE_SHARD") ?? "0/1").Split('/').Select(int.Parse).ToArray();
+        var chars = ModelDb.AllCharacters.Select(c => c.Id.Entry).ToList();
+        var model = NetModel();
+        for (int i = 0; i < n; i++)
+        {
+            int gi = i * shard[1] + shard[0];
+            string ch = Environment.GetEnvironmentVariable("RUN_CHAR") ?? chars[gi % chars.Count];
+            var policy = new Sts2Sim.Runs.SimpleRunPolicy(new Sts2Sim.Learning.NetBot(model), gi);
+            var rs = Sts2Sim.Runs.RunSession.Create(ch, asc, $"RUN{gi}", policy);
+            rs.Verbose = Environment.GetEnvironmentVariable("RUN_VERBOSE") == "1";
+            if (Environment.GetEnvironmentVariable("RUN_GODMODE") == "1") // flow testing only: reach late acts
+            {
+                rs.Player.Creature.SetMaxHpInternal(9999);
+                rs.Player.Creature.SetCurrentHpInternal(9999);
+            }
+            var r = await rs.Play();
+            rs.Dispose();
+            Console.WriteLine("RUNRESULT " + System.Text.Json.JsonSerializer.Serialize(new { run = gi, character = ch, r.Won, r.Floor, r.Act, r.Hp, r.MaxHp, r.Combats, r.CombatsWon, r.KilledBy, r.Error, ms = Math.Round(r.Ms), r.Gold, r.DeckSize }));
+            if (r.Error != null) foreach (var t in rs.Trace.TakeLast(12)) Console.WriteLine("   | " + t);
+        }
         return 0;
     }
 

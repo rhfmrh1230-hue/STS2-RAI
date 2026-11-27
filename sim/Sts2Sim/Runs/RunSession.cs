@@ -1,0 +1,317 @@
+using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Commands;
+using MegaCrit.Sts2.Core.Context;
+using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
+using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Entities.Merchant;
+using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Entities.RestSite;
+using MegaCrit.Sts2.Core.Events;
+using MegaCrit.Sts2.Core.Map;
+using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Multiplayer;
+using MegaCrit.Sts2.Core.Rewards;
+using MegaCrit.Sts2.Core.Rooms;
+using MegaCrit.Sts2.Core.Runs;
+using MegaCrit.Sts2.Core.TestSupport;
+using MegaCrit.Sts2.Core.Unlocks;
+using Sts2Sim.Bots;
+
+namespace Sts2Sim.Runs;
+
+/// <summary>Decisions of a full run. Combat goes through <see cref="ICombatBot"/>; everything else through these hooks.</summary>
+public interface IRunPolicy
+{
+    ICombatBot Combat { get; }
+    MapPoint ChooseMapPoint(RunSession r, IReadOnlyList<MapPoint> options);
+    int ChooseEventOption(RunSession r, EventModel ev, IReadOnlyList<EventOption> options);
+    int ChooseRestOption(RunSession r, IReadOnlyList<RestSiteOption> options);
+    /// <summary>Index into options, or -1 to skip (or an alternative via <paramref name="alternatives"/>).</summary>
+    CardRewardSelection ChooseCardReward(RunSession r, IReadOnlyList<CardCreationResult> options, IReadOnlyList<CardRewardAlternative> alternatives);
+    IReadOnlyList<int> ChooseCards(RunSession r, IReadOnlyList<CardModel> options, int min, int max);
+    bool TakeReward(RunSession r, Reward reward);
+    /// <summary>Next purchase, or null to leave the shop.</summary>
+    MerchantEntry? ChoosePurchase(RunSession r, IReadOnlyList<MerchantEntry> affordable);
+}
+
+public sealed record RunResult(bool Won, int Floor, int Act, int Hp, int MaxHp, int Combats, int CombatsWon, string? KilledBy, string? Error, double Ms, int Gold, int DeckSize);
+
+/// <summary>
+/// Plays a full run headless inside one game state: Neow, map navigation, combats (via the combat bot on a session
+/// attached to the native combat), rewards, events, rest sites, shops, treasure, act transitions, victory.
+/// </summary>
+public sealed class RunSession
+{
+    public RunState Run { get; }
+    public Player Player => Run.Players[0];
+    public IRunPolicy Policy { get; }
+    public int Combats { get; private set; }
+    public int CombatsWon { get; private set; }
+    public string? LastEncounter { get; private set; }
+    public List<string> Trace { get; } = [];
+    public bool Verbose;
+
+    readonly SimCardSelector _selector = new();
+    AbstractRoom? _handledRoom;
+
+    public static int MaxSteps = 5000;
+
+    RunSession(RunState run, IRunPolicy policy) { Run = run; Policy = policy; }
+
+    static RunSession? _live;
+    IDisposable? _selectorScope;
+
+    /// <summary>Release this run's hooks so the next run (in the same process) can start cleanly.</summary>
+    public void Dispose()
+    {
+        _selector.Abandon();
+        _selectorScope?.Dispose();
+        _selectorScope = null;
+        if (RewardsSet.testSelector == (Func<RewardsSet, Task>)HandleRewards) RewardsSet.testSelector = null;
+        if (ReferenceEquals(_live, this)) _live = null;
+    }
+
+    public static RunSession Create(string character, int ascension, string seed, IRunPolicy policy)
+    {
+        _live?.Dispose();
+        CombatSession.ResetGlobals();
+        GameShim.RunWon = false;
+        var player = Player.CreateForNewRun(ModelDb.AllCharacters.First(c => c.Id.Entry == character), UnlockState.all, 1uL);
+        var run = RunState.CreateForTest(players: [player], ascensionLevel: ascension, seed: seed);
+        LocalContext.NetId = 1;
+        RunManager.Instance.SetUpTest(run, new NetSingleplayerGameService());
+        RunManager.Instance.GenerateRooms();
+        var rs = new RunSession(run, policy);
+        rs._selectorScope = CardSelectCmd.UseSelector(rs._selector);
+        _live = rs;
+        rs._selector.RewardChooser = (o, a) => policy.ChooseCardReward(rs, o, a);
+        RewardsSet.testSelector = rs.HandleRewards;
+        return rs;
+    }
+
+    void Log(string s)
+    {
+        Trace.Add(s);
+        if (Trace.Count > 400) Trace.RemoveAt(0);
+        if (Verbose) Console.WriteLine(s);
+    }
+
+    public async Task<RunResult> Play()
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        string? error = null;
+        try
+        {
+            await RunManager.Instance.FinalizeStartingRelics();
+            RunManager.Instance.Launch();
+            await RunManager.Instance.EnterAct(0, doTransition: false);
+            for (int step = 0; step < MaxSteps; step++)
+            {
+                await Settle();
+                if (IsOver()) break;
+                await Next();
+            }
+            if (!IsOver()) error = "step limit";
+        }
+        catch (Exception e) { error = $"{e.GetType().Name}: {e.Message.Split('\n')[0]} @ {e.StackTrace?.Split('\n').FirstOrDefault(l => l.Contains("MegaCrit") || l.Contains("Sts2Sim"))?.Trim()}"; }
+        finally { RewardsSet.testSelector = null; }
+        bool won = GameShim.RunWon;
+        return new RunResult(won && error == null, Run.TotalFloor, Run.CurrentActIndex + 1, Player.Creature.CurrentHp, Player.Creature.MaxHp,
+            Combats, CombatsWon, Player.Creature.IsDead && !won ? LastEncounter : null, error, sw.Elapsed.TotalMilliseconds, Player.Gold, Player.Deck.Cards.Count);
+    }
+
+    bool IsOver() => GameShim.RunWon || Player.Creature.IsDead || Run.IsGameOver;
+
+    /// <summary>
+    /// Let pending game work run, answering any out-of-combat card prompt it raises (an event, reward or shop task may be
+    /// waiting on one). Never blocks on a game task directly, so prompts can't deadlock the run.
+    /// </summary>
+    async Task Settle()
+    {
+        var done = RunManager.Instance.ActionExecutor.FinishedExecutingActions();
+        for (int i = 0; i < 64; i++) { AnswerPrompt(); await Task.Yield(); }
+        await PumpUntil(done);
+        for (int i = 0; i < 64; i++) { AnswerPrompt(); await Task.Yield(); }
+    }
+
+    bool AnswerPrompt()
+    {
+        if (_selector.Pending is not { } p || CombatManager.Instance.IsInProgress) return false;
+        var pick = Policy.ChooseCards(this, p.Options, p.MinSelect, p.MaxSelect);
+        Log($"  choose cards [{string.Join(",", pick.Select(i => p.Options[i].Id.Entry))}] of {p.Options.Count} (min {p.MinSelect} max {p.MaxSelect})");
+        _selector.Answer([.. pick]);
+        return true;
+    }
+
+    async Task Next()
+    {
+        // 1) a card prompt outside combat (smith, removal, transform, event effects ...)
+        if (AnswerPrompt()) return;
+        // 2) combat
+        if (CombatManager.Instance.IsInProgress)
+        {
+            await PlayCombat();
+            return;
+        }
+        var room = Run.CurrentRoom;
+        if (room != null && !ReferenceEquals(room, _handledRoom))
+        {
+            switch (room)
+            {
+                case EventRoom:
+                    if (await StepEvent()) return;
+                    break;
+                case RestSiteRoom:
+                    await RestSite();
+                    break;
+                case MerchantRoom mr:
+                    await Shop(mr);
+                    break;
+                case TreasureRoom:
+                    // headless: the chest UI normally picks; single player gets the offered relic
+                    RunManager.Instance.TreasureRoomRelicSynchronizer.PickRelicLocally(0);
+                    await Settle();
+                    Log($"F{Run.TotalFloor} treasure (relics {Player.Relics.Count}, gold {Player.Gold})");
+                    break;
+                case CombatRoom cr when cr.RoomType == RoomType.Boss:
+                    _handledRoom = room;
+                    await AfterBoss();
+                    return;
+            }
+            _handledRoom = room;
+            if (Run.CurrentRoomCount > 1) // e.g. a combat started from an event: resume the event
+            {
+                await RunManager.Instance.ProceedFromTerminalRewardsScreen();
+                return;
+            }
+        }
+        await MoveOnMap();
+    }
+
+    async Task PlayCombat()
+    {
+        Combats++;
+        LastEncounter = (Run.CurrentRoom as CombatRoom)?.Encounter?.Id.Entry ?? Run.CurrentRoom?.GetType().Name;
+        int hp0 = Player.Creature.CurrentHp;
+        var s = await CombatSession.AttachNative(Run, _selector);
+        while (!s.IsOver) s = await Policy.Combat.PlayTurn(s);
+        if (Player.Creature.IsAlive) CombatsWon++;
+        Log($"F{Run.TotalFloor} combat {LastEncounter}: {(Player.Creature.IsAlive ? "won" : "LOST")} hp {hp0}->{Player.Creature.CurrentHp}/{Player.Creature.MaxHp}");
+        // Headless there is no combat UI, which is what offers the rewards after the victory animation (NCombatUi.OnCombatWon).
+        if (Player.Creature.IsAlive && Run.CurrentRoom is CombatRoom cr && cr.Encounter.ShouldGiveRewards)
+        {
+            await Settle();
+            await cr.OfferRoomEndRewards();
+            await Settle();
+        }
+    }
+
+    AbstractRoom? _eventRoom;
+    int _eventChoices;
+
+    async Task<bool> StepEvent()
+    {
+        var ev = RunManager.Instance.EventSynchronizer.GetLocalEvent();
+        if (ev == null || ev.IsFinished) return false;
+        if (!ReferenceEquals(_eventRoom, Run.CurrentRoom)) { _eventRoom = Run.CurrentRoom; _eventChoices = 0; }
+        var options = ev.CurrentOptions;
+        var open = options.Where(o => !o.IsLocked).ToList();
+        if (open.Count == 0) return false;
+        // guard against events that loop (repeatable options) or need custom UI (e.g. Crystal Sphere's mini-game)
+        if (++_eventChoices > 20) { Log($"F{Run.TotalFloor} event {ev.Id.Entry}: giving up after 20 choices"); return false; }
+        int k = _eventChoices > 12 && open.FindIndex(o => o.IsProceed) is int pk && pk >= 0 ? pk : Policy.ChooseEventOption(this, ev, open);
+        int index = options.ToList().IndexOf(open[k]);
+        Log($"F{Run.TotalFloor} event {ev.Id.Entry}: option {open[k].TextKey}{(open[k].IsProceed ? " (proceed)" : "")}");
+        RunManager.Instance.EventSynchronizer.ChooseLocalOption(index);
+        await Settle();
+        await PumpUntil(RunManager.Instance.EventSynchronizer.AwaitPendingOptionTasks());
+        if (open[k].IsProceed) return false;
+        return !ev.IsFinished || CombatManager.Instance.IsInProgress || _selector.Pending != null;
+    }
+
+    async Task RestSite()
+    {
+        var opts = RunManager.Instance.RestSiteSynchronizer.GetLocalOptions().Where(o => o.IsEnabled).ToList();
+        if (opts.Count == 0) return;
+        int k = Policy.ChooseRestOption(this, opts);
+        var all = RunManager.Instance.RestSiteSynchronizer.GetLocalOptions().ToList();
+        Log($"F{Run.TotalFloor} rest: {opts[k].OptionId} (hp {Player.Creature.CurrentHp}/{Player.Creature.MaxHp})");
+        var t = RunManager.Instance.RestSiteSynchronizer.ChooseLocalOption(all.IndexOf(opts[k]));
+        await PumpUntil(t);
+    }
+
+    async Task Shop(MerchantRoom mr)
+    {
+        var inv = mr.GetLocalInventory();
+        for (int guard = 0; guard < 20; guard++)
+        {
+            var entries = new List<MerchantEntry>();
+            entries.AddRange(inv.CardEntries.Where(e => e.IsStocked && e.EnoughGold));
+            entries.AddRange(inv.RelicEntries.Where(e => e.IsStocked && e.EnoughGold));
+            entries.AddRange(inv.PotionEntries.Where(e => e.IsStocked && e.EnoughGold));
+            if (inv.CardRemovalEntry is { IsStocked: true, EnoughGold: true } rem) entries.Add(rem);
+            var pick = Policy.ChoosePurchase(this, entries);
+            if (pick == null) break;
+            Log($"F{Run.TotalFloor} shop: buy {Describe(pick)} for {pick.Cost} (gold {Player.Gold})");
+            var t = pick.OnTryPurchaseWrapper(inv);
+            await PumpUntil(t);
+        }
+    }
+
+    /// <summary>Drive the loop while answering card prompts until <paramref name="t"/> completes.</summary>
+    async Task PumpUntil(Task t)
+    {
+        for (int i = 0; !t.IsCompleted; i++)
+        {
+            if (i > 200000) throw new SimStuckException($"run stuck waiting (room {Run.CurrentRoom?.GetType().Name}, combat {CombatManager.Instance.IsInProgress})");
+            AnswerPrompt();
+            await Task.Yield();
+        }
+        await t;
+    }
+
+    static string Describe(MerchantEntry e) => e switch
+    {
+        MerchantCardEntry c => "card " + c.CreationResult?.Card?.Id.Entry,
+        MerchantRelicEntry r => "relic " + r.Model?.Id.Entry,
+        MerchantPotionEntry p => "potion " + p.Model?.Id.Entry,
+        MerchantCardRemovalEntry => "card removal",
+        _ => e.GetType().Name,
+    };
+
+    async Task AfterBoss()
+    {
+        Log($"F{Run.TotalFloor} boss defeated (act {Run.CurrentActIndex + 1})");
+        bool secondBoss = Run.Map.SecondBossMapPoint != null && Run.CurrentMapCoord == Run.Map.BossMapPoint.coord;
+        if (secondBoss) { await MoveOnMap(); return; }
+        RunManager.Instance.ActChangeSynchronizer.SetLocalPlayerReady();
+        await Settle();
+    }
+
+    async Task MoveOnMap()
+    {
+        await Settle(); // e.g. The Architect's PROCEED wins the run asynchronously
+        if (IsOver()) return;
+        var cur = Run.CurrentMapPoint;
+        IReadOnlyList<MapPoint> options = cur == null ? [Run.Map.StartingMapPoint] : cur.Children.OrderBy(c => c.coord.col).ToList();
+        if (options.Count == 0) throw new InvalidOperationException($"no map options at {cur?.coord} (room {Run.CurrentRoom?.GetType().Name})");
+        var next = Policy.ChooseMapPoint(this, options);
+        Log($"F{Run.TotalFloor + 1} -> {next.PointType} {next.coord}");
+        await RunManager.Instance.EnterMapCoord(next.coord);
+    }
+
+    /// <summary>TestMode reward hook: take the rewards the policy wants, then close the set.</summary>
+    async Task HandleRewards(RewardsSet set)
+    {
+        set.ThrowInTestIfRewardsNotTaken = false;
+        Log($"  rewards: {string.Join(", ", set.Rewards.Select(r => r.GetType().Name))}");
+        foreach (var reward in set.Rewards.ToList())
+        {
+            if (!Policy.TakeReward(this, reward)) continue;
+            bool ok = await RunManager.Instance.RewardsSetSynchronizer.SelectLocalReward(reward);
+            Log($"    took {reward.GetType().Name}: {ok} (gold {Player.Gold}, deck {Player.Deck.Cards.Count})");
+        }
+        if (!RunManager.Instance.RewardsSetSynchronizer.IsRewardsSetCompleted(set))
+            RunManager.Instance.RewardsSetSynchronizer.SkipLocalRewardsSet();
+    }
+}

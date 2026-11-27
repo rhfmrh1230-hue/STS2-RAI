@@ -92,14 +92,17 @@ public sealed class CombatSession
     public static int MaxTurns = 80, MaxSpins = 200_000, MaxActionsPerTurn = 200;
 
     readonly SimCardSelector _selector;
-    readonly IDisposable _selectorScope;
+    readonly IDisposable? _selectorScope;
+    bool _native;
+    /// <summary>True for sessions attached to a combat inside a full run (see RunSession): no snapshot/restore.</summary>
+    public bool IsNative => _native;
     int _actionsThisTurn, _turnOfLastAction = -1;
 
     static readonly PacketWriter Writer = new();
     static readonly System.Reflection.MethodInfo InitializeSavedRun =
         typeof(RunManager).GetMethod("InitializeSavedRun", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
 
-    CombatSession(CombatSnapshot snapshot, RunState run, SimCardSelector selector, IDisposable scope)
+    CombatSession(CombatSnapshot snapshot, RunState run, SimCardSelector selector, IDisposable? scope)
     {
         Snapshot = snapshot;
         Run = run;
@@ -184,9 +187,20 @@ public sealed class CombatSession
         return session;
     }
 
+    /// <summary>Attach to a combat that the running game started natively (full-run simulation). The run owns the selector.</summary>
+    internal static async Task<CombatSession> AttachNative(RunState run, SimCardSelector selector)
+    {
+        var s = new CombatSession(new CombatSnapshot([], "native", []), run, selector, null) { _native = true };
+        s.RoomType = run.CurrentRoom?.RoomType ?? RoomType.Monster;
+        Live = s;
+        await s.AdvanceToDecision();
+        return s;
+    }
+
     /// <summary>Rebuild the exact state of <paramref name="snapshot"/> (resets the process' game state).</summary>
     public static async Task<CombatSession> Restore(CombatSnapshot snapshot)
     {
+        if (snapshot.EncounterId == "native") throw new InvalidOperationException("Native (full-run) combats cannot be restored.");
         // Shortcut: the live session is an un-poisoned prefix of the target -> just step the remaining actions.
         if (!DisableRestoreShortcuts && Live is { } live && !live._poisoned && !live.IsOver
             && ReferenceEquals(live.Snapshot.BaseRun, snapshot.BaseRun) && live.Snapshot.EncounterId == snapshot.EncounterId
@@ -350,10 +364,11 @@ public sealed class CombatSession
     {
         if (_cleanedUp) return;
         _cleanedUp = true;
+        if (_native) return; // the run session owns the selector
         // An abandoned session may have the game awaiting a card selection; cancel it so that combat's turn loop
         // ends (the next combat's turn loop waits for the previous one to finish).
         _selector.Abandon();
-        _selectorScope.Dispose();
+        _selectorScope?.Dispose();
     }
 
     // ---------- legal actions
@@ -549,6 +564,9 @@ sealed class SimCardSelector : ICardSelector
         tcs?.TrySetCanceled();
     }
 
-    // Card rewards are out-of-combat; not driven by CombatSession.
-    public CardRewardSelection GetSelectedCardReward(IReadOnlyList<CardCreationResult> options, IReadOnlyList<CardRewardAlternative> alternatives) => default;
+    /// <summary>Synchronous decision hook for card rewards (the game asks synchronously). Default: take nothing.</summary>
+    public Func<IReadOnlyList<CardCreationResult>, IReadOnlyList<CardRewardAlternative>, CardRewardSelection>? RewardChooser;
+
+    public CardRewardSelection GetSelectedCardReward(IReadOnlyList<CardCreationResult> options, IReadOnlyList<CardRewardAlternative> alternatives) =>
+        RewardChooser?.Invoke(options, alternatives) ?? default;
 }
