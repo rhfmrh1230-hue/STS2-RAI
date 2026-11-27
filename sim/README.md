@@ -90,6 +90,19 @@ Note: in NonInteractive/Test mode the game's executor skips its post-action chec
 disabled; `ReplayRunner` re-enables both so the comparison happens at the same points as in the real game.
 `PROBE_VERBOSE=1` prints game logs.
 
+## Performance notes (v0.111.1, 1 thread)
+
+Measured with `PROBE_MODE=profile` (phase timers) and `sim/tools/TraceTop` (EventPipe CPU samples via TraceEvent):
+
+- Game logic runs synchronously inside each step (≈0–2 loop items per action): ~190 µs per card play, ~850 µs per
+  end turn (enemy turn + next draw). Cost is spread over hook iteration (~100 listener walks per action).
+- Search time is dominated by **restores** (replay from combat start): ~3.5–4.5 ms each mid-fight, mostly from beam
+  sibling expansion. Fixed restore overhead ≈ 1 ms (room entry, run rebuild).
+- Applied: allocation-free `CombatState.Players`, cached run deserialization, prefix-extension restores, cheap
+  `StateKey()` for search transpositions (instead of the 300 µs game checksum). Default tiered JIT + PGO is fastest.
+- Not done (yet): in-memory cloning of the whole game state — would make restores O(1) but needs copying async turn
+  loop state and static singletons.
+
 ## Known gaps
 
 - Real-game validation so far covers one short replay (first turn only, no enemy turn): collect more with

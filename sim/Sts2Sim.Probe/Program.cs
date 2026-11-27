@@ -18,6 +18,9 @@ return HeadlessLoop.Run(async () =>
         "replay" => await Modes.Replay(),
         "bots" => await Modes.Bots(),
         "fights" => Modes.Fights(),
+        "profile" => await Modes.Profile(),
+        "micro" => await Modes.Micro(),
+        "leak" => await Modes.Leak(),
         var m => throw new ArgumentException($"unknown PROBE_MODE {m}"),
     };
 });
@@ -128,6 +131,91 @@ static class Modes
             }
         return 0;
     }
+
+    /// <summary>Time breakdown of a realistic workload (rollout bot on a fixed sample of history fights).</summary>
+    public static async Task<int> Profile()
+    {
+        var fights = RunHistoryScenarios.AllFights(RunHistoryScenarios.FindHistoryFiles(null), out _).Where(f => f.Build == "v0.111.1").ToList();
+        int n = EnvInt("PROBE_N", 12);
+        var sample = Enumerable.Range(0, n).Select(i => fights[(i * 37) % fights.Count]).ToList();
+        await BotRunner.PlayCombat(new BeamBot(rolloutSeeds: 4), sample[0].Scenario); // warm-up / JIT
+        SimProfile.Reset();
+        SimHost.ExceptionTypes = new();
+        long ex0 = SimHost.FirstChanceCount, pr0 = GodotShim.PrintCount;
+        var sw = Stopwatch.StartNew();
+        int wins = 0;
+        foreach (var f in sample) wins += (await BotRunner.PlayCombat(new BeamBot(rolloutSeeds: 4), f.Scenario)).Won ? 1 : 0;
+        Console.WriteLine($"[profile] {n} fights in {sw.ElapsedMilliseconds} ms ({sw.ElapsedMilliseconds / n} ms/fight), won {wins}");
+        Console.WriteLine(SimProfile.Report());
+        Console.WriteLine($"  first-chance exceptions: {SimHost.FirstChanceCount - ex0}   godot prints: {GodotShim.PrintCount - pr0}");
+        foreach (var (k, v) in SimHost.ExceptionTypes.OrderByDescending(kv => kv.Value).Take(8)) Console.WriteLine($"    x{v} {k}");
+        return 0;
+    }
+
+    public static async Task<int> Micro()
+    {
+        var fights = RunHistoryScenarios.AllFights(RunHistoryScenarios.FindHistoryFiles(null), out _).Where(f => f.Build == "v0.111.1").ToList();
+        var f = fights.First(x => x.Scenario.Loadout.Relics.Count > 8);
+        var s = await f.Scenario.Start();
+        var cs = s.State!;
+        Console.WriteLine($"[micro] {f.Scenario.Name} relics={s.Player.Relics.Count} deck={s.Player.Deck.Cards.Count} creatures={cs.Creatures.Count} hookListeners={cs.IterateHookListeners().Count()}");
+        void Bench(string name, Action a, int n = 20000)
+        {
+            for (int i = 0; i < 200; i++) a();
+            var sw = Stopwatch.StartNew();
+            for (int i = 0; i < n; i++) a();
+            Console.WriteLine($"  {name,-40} {sw.Elapsed.TotalMilliseconds * 1000 / n,8:F2} µs");
+        }
+        var h = new HarmonyLib.Harmony("probe.count");
+        h.Patch(HarmonyLib.AccessTools.Method(typeof(MegaCrit.Sts2.Core.Combat.CombatState), "IterateHookListeners"),
+            prefix: new HarmonyLib.HarmonyMethod(typeof(Counter).GetMethod(nameof(Counter.Hit))));
+        // count hook iterations during real play
+        long c0 = Counter.N; var swp = Stopwatch.StartNew(); int plays = 0, ends = 0;
+        var rng = new Random(3);
+        for (int t = 0; t < 4 && !s.IsOver; t++)
+        {
+            while (!s.IsOver)
+            {
+                var legal = s.LegalActions();
+                var pc = legal.Where(a => a is PlayCard || s.Decision == DecisionKind.CardSelect).ToList();
+                if (pc.Count == 0) { await s.Step(new EndTurn()); ends++; break; }
+                await s.Step(pc[rng.Next(pc.Count)]); plays++;
+            }
+        }
+        Console.WriteLine($"  during play: {plays} plays + {ends} end turns -> {Counter.N - c0} hook iterations ({(Counter.N - c0) / (double)(plays + ends):F0}/action), {swp.Elapsed.TotalMilliseconds:F0} ms");
+        s = await f.Scenario.Start(); cs = s.State!;
+        Bench("CombatState.Players", () => _ = cs.Players.Count);
+        Bench("IterateHookListeners (enumerate)", () => { foreach (var _ in cs.IterateHookListeners()) { } });
+        var card = s.Player.PlayerCombatState!.Hand.Cards[0];
+        Bench("card.CanPlay()", () => card.CanPlay());
+        Bench("LegalActions()", () => s.LegalActions(), 2000);
+        Bench("Checksum()", () => s.Checksum(), 2000);
+        Bench("Heuristic.IncomingDamage", () => Heuristic.IncomingDamage(s), 5000);
+        Bench("Log.Info", () => MegaCrit.Sts2.Core.Logging.Log.Info($"test {card.Id.Entry} {cs.Creatures.Count}"));
+        Bench("Time.GetTicksMsec (patched)", () => Godot.Time.GetTicksMsec());
+        return 0;
+    }
+
+    public static async Task<int> Leak()
+    {
+        var fights = RunHistoryScenarios.AllFights(RunHistoryScenarios.FindHistoryFiles(null), out _).Where(f => f.Build == "v0.111.1").ToList();
+        var s = await fights[5].Scenario.Start();
+        var rng = new Random(1);
+        for (int i = 0; i < 12 && !s.IsOver; i++) { var l = s.LegalActions(); await s.Step(l[rng.Next(l.Count)]); }
+        var snap = s.Snapshot;
+        var allies = typeof(MegaCrit.Sts2.Core.Combat.CombatState).GetField("_allies", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        for (int round = 0; round < 6; round++)
+        {
+            var sw = Stopwatch.StartNew();
+            for (int i = 0; i < 100; i++) s = await CombatSession.Restore(snap);
+            var cs = s.State!;
+            Console.WriteLine($"[leak] restores {(round + 1) * 100}: {sw.Elapsed.TotalMilliseconds / 100:F2} ms/restore  allies={((System.Collections.IList)allies.GetValue(cs)!).Count} enemies={cs.Enemies.Count} " +
+                $"players={cs.Players.Count} runPlayers={s.Run.Players.Count} gcHeap={GC.GetTotalMemory(false) / 1048576}MB");
+        }
+        return 0;
+    }
+
+    public static class Counter { public static long N; public static void Hit() => N++; }
 
     public static int Fights()
     {

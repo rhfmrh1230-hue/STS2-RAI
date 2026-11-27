@@ -81,7 +81,7 @@ public sealed class BeamBot(int width = 6, int maxDepth = 14, int verify = 5, in
         var root = new Line(s.Snapshot, Heuristic.BeforeEndTurn(s, rootPotions, _w), s.Decision == DecisionKind.Play, false);
         var stops = new List<Line>();
         if (root.CanStop) stops.Add(root);
-        var seen = new HashSet<(uint, DecisionKind)> { (s.Checksum(), s.Decision) };
+        var seen = new HashSet<int> { s.StateKey() };
         var beam = new List<Line> { root };
         CombatSession live = s;
         int nodes = 0;
@@ -91,14 +91,14 @@ public sealed class BeamBot(int width = 6, int maxDepth = 14, int verify = 5, in
             var next = new List<Line>();
             foreach (var node in beam)
             {
-                if (!IsAt(live, node.Snap)) live = await CombatSession.Restore(node.Snap);
+                if (!IsAt(live, node.Snap)) { SimProfile.AddCount("bot.restore.beamNode", node.Snap.Actions.Count); live = await CombatSession.Restore(node.Snap); }
                 var actions = live.LegalActions().Where(a => a is not EndTurn).ToList();
                 foreach (var a in actions)
                 {
                     if (++nodes > maxNodes) break;
-                    if (!IsAt(live, node.Snap)) live = await CombatSession.Restore(node.Snap);
+                    if (!IsAt(live, node.Snap)) { SimProfile.AddCount("bot.restore.beamChild", node.Snap.Actions.Count); live = await CombatSession.Restore(node.Snap); }
                     await live.Step(a);
-                    if (!seen.Add((live.Checksum(), live.Decision))) continue;
+                    if (!seen.Add(live.StateKey())) continue;
                     var q = Heuristic.BeforeEndTurn(live, rootPotions, _w);
                     var line = new Line(live.Snapshot, q, live.Decision == DecisionKind.Play || live.IsOver, live.IsOver);
                     if (line.CanStop) stops.Add(line);
@@ -132,6 +132,7 @@ public sealed class BeamBot(int width = 6, int maxDepth = 14, int verify = 5, in
                 double sum = 0;
                 for (int k = 0; k < rolloutSeeds; k++)
                 {
+                    SimProfile.AddCount("bot.restore.rollout", c.Snap.Actions.Count);
                     var r = await CombatSession.Restore(c.Snap);
                     await r.Step(new Reseed(seedBase + (ulong)k));
                     await r.Step(new EndTurn());

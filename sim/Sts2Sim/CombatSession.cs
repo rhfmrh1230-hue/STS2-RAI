@@ -34,6 +34,9 @@ public sealed record UsePotion(int Slot, uint? TargetId) : SimAction;
 public sealed record Choose(ImmutableArray<int> Indices) : SimAction
 {
     public override string ToString() => $"Choose([{string.Join(",", Indices)}])";
+    // value equality on contents (ImmutableArray compares by reference)
+    public bool Equals(Choose? other) => other is not null && Indices.AsSpan().SequenceEqual(other.Indices.AsSpan());
+    public override int GetHashCode() { var h = new HashCode(); foreach (var i in Indices) h.Add(i); return h.ToHashCode(); }
 }
 
 /// <summary>
@@ -154,14 +157,19 @@ public sealed class CombatSession
     /// <summary>Start a combat against <paramref name="encounterId"/> from a serialized pre-combat run.</summary>
     public static async Task<CombatSession> FromRun(byte[] baseRun, string encounterId)
     {
+        long t0 = SimProfile.Now;
         ResetGlobals();
-        var save = DeserializeRun(baseRun);
+        SimProfile.Since("restore.cleanup", ref t0);
+        var save = DeserializeCached(baseRun);
+        SimProfile.Since("restore.deserialize", ref t0);
         var run = RunState.FromSerializable(save);
+        SimProfile.Since("restore.runFromSave", ref t0);
         LocalContext.NetId = 1;
         GameShim.SkipNewRunInit = true;
         try { RunManager.Instance.SetUpTest(run, new NetSingleplayerGameService()); }
         finally { GameShim.SkipNewRunInit = false; }
         InitializeSavedRun.Invoke(RunManager.Instance, [save]);
+        SimProfile.Since("restore.setUpRun", ref t0);
         var selector = new SimCardSelector();
         var scope = CardSelectCmd.UseSelector(selector);
         var session = new CombatSession(new CombatSnapshot(baseRun, encounterId, []), run, selector, scope);
@@ -169,18 +177,43 @@ public sealed class CombatSession
         var encounter = ModelDb.AllEncounters.First(e => e.Id.Entry == encounterId).ToMutable();
         session.RoomType = encounter.RoomType;
         await RunManager.Instance.EnterRoomDebug(encounter.RoomType, model: encounter, showTransition: false);
+        SimProfile.Since("restore.enterRoom", ref t0);
         await session.AdvanceToDecision();
+        SimProfile.Since("restore.combatStart", ref t0);
         return session;
     }
 
     /// <summary>Rebuild the exact state of <paramref name="snapshot"/> (resets the process' game state).</summary>
     public static async Task<CombatSession> Restore(CombatSnapshot snapshot)
     {
+        // Shortcut: the live session is an un-poisoned prefix of the target -> just step the remaining actions.
+        if (!DisableRestoreShortcuts && Live is { } live && !live._poisoned && !live.IsOver
+            && ReferenceEquals(live.Snapshot.BaseRun, snapshot.BaseRun) && live.Snapshot.EncounterId == snapshot.EncounterId
+            && live.Snapshot.Actions.Count <= snapshot.Actions.Count && IsPrefix(live.Snapshot.Actions, snapshot.Actions))
+        {
+            long tp = SimProfile.Now;
+            for (int i = live.Snapshot.Actions.Count; i < snapshot.Actions.Count; i++) await live.Step(snapshot.Actions[i]);
+            live.Snapshot = snapshot;
+            SimProfile.Since("restore.prefixExtend", ref tp);
+            return live;
+        }
         var s = await FromRun(snapshot.BaseRun, snapshot.EncounterId);
+        long t0 = SimProfile.Now;
         foreach (var a in snapshot.Actions) await s.Step(a);
+        SimProfile.Since("restore.replayActions", ref t0);
         s.Snapshot = snapshot; // value-equal; keep the caller's instance so reference checks work
         return s;
     }
+
+    static bool IsPrefix(ImmutableList<SimAction> prefix, ImmutableList<SimAction> full)
+    {
+        if (ReferenceEquals(prefix, full)) return true;
+        for (int i = 0; i < prefix.Count; i++) if (!Equals(prefix[i], full[i])) return false;
+        return true;
+    }
+
+    /// <summary>Set if a step threw midway: the game state may no longer match <see cref="Snapshot"/>.</summary>
+    bool _poisoned;
 
     /// <summary>The single live session (game state is global); replaced whenever a new one starts.</summary>
     public static CombatSession? Live { get; private set; }
@@ -196,6 +229,19 @@ public sealed class CombatSession
     // ---------- stepping
 
     public async Task Step(SimAction action)
+    {
+        long t0 = SimProfile.Now;
+        long items0 = HeadlessLoop.Current?.Executed ?? 0;
+        try { await StepCore(action); }
+        catch { _poisoned = true; throw; }
+        finally
+        {
+            SimProfile.Add("step." + action.GetType().Name, SimProfile.Now - t0);
+            SimProfile.AddCount("loopItems." + action.GetType().Name, (HeadlessLoop.Current?.Executed ?? 0) - items0);
+        }
+    }
+
+    async Task StepCore(SimAction action)
     {
         if (Live != this) throw new InvalidOperationException("This session was superseded by a newer one (game state is global).");
         if (IsOver) throw new InvalidOperationException("Combat is over.");
@@ -292,6 +338,7 @@ public sealed class CombatSession
                 Decision = DecisionKind.Play;
                 return;
             }
+            SimProfile.AddCount("advance.spins", 1);
             if (spins > MaxSpins) throw new SimStuckException($"no decision after {MaxSpins} loop turns: {Describe()} | {Internals()}");
             await Task.Yield();
         }
@@ -311,6 +358,13 @@ public sealed class CombatSession
     // ---------- legal actions
 
     public IReadOnlyList<SimAction> LegalActions()
+    {
+        long t0 = SimProfile.Now;
+        try { return LegalActionsCore(); }
+        finally { SimProfile.Add("legalActions", SimProfile.Now - t0); }
+    }
+
+    IReadOnlyList<SimAction> LegalActionsCore()
     {
         var list = new List<SimAction>();
         if (Decision == DecisionKind.CardSelect)
@@ -365,7 +419,13 @@ public sealed class CombatSession
     // ---------- inspection
 
     /// <summary>Game's own full-state checksum (same one multiplayer uses to detect desyncs).</summary>
-    public uint Checksum() => RunManager.Instance.ChecksumTracker.GenerateChecksum(NetFullCombatState.FromRun(Run, null));
+    public uint Checksum()
+    {
+        long t0 = SimProfile.Now;
+        var c = RunManager.Instance.ChecksumTracker.GenerateChecksum(NetFullCombatState.FromRun(Run, null));
+        SimProfile.Add("checksum", SimProfile.Now - t0);
+        return c;
+    }
 
     /// <summary>Engine-level state for diagnosing stalls.</summary>
     public string Internals()
@@ -378,6 +438,32 @@ public sealed class CombatSession
                $"exec(running={rm.ActionExecutor.IsRunning} paused={rm.ActionExecutor.IsPaused} current={cur}:{cur?.State}) " +
                $"selector(ours={ReferenceEquals(CardSelectCmd.Selector, _selector)} pending={_selector.Pending != null}) live={ReferenceEquals(Live, this)} " +
                $"recentGameExceptions=[{string.Join(" || ", SimHost.RecentGameExceptions)}]";
+    }
+
+    /// <summary>
+    /// Cheap fingerprint of the decision-relevant visible state (for search transposition detection; much cheaper than
+    /// <see cref="Checksum"/>). Collisions only cost search quality, never simulation correctness.
+    /// </summary>
+    public int StateKey()
+    {
+        var h = new HashCode();
+        h.Add(Decision);
+        var pcs = Player.PlayerCombatState;
+        if (pcs != null)
+        {
+            h.Add(pcs.TurnNumber); h.Add(pcs.Energy); h.Add(pcs.Stars);
+            foreach (var c in pcs.Hand.Cards) { h.Add(c.Id.Entry); h.Add(c.CurrentUpgradeLevel); }
+            h.Add(pcs.DrawPile.Cards.Count); h.Add(pcs.DiscardPile.Cards.Count); h.Add(pcs.ExhaustPile.Cards.Count);
+        }
+        foreach (var p in Player.PotionSlots) h.Add(p?.Id.Entry);
+        if (State is { } cs)
+            foreach (var c in cs.Creatures)
+            {
+                h.Add(c.CombatId); h.Add(c.CurrentHp); h.Add(c.Block);
+                foreach (var pw in c.Powers) { h.Add(pw.Id.Entry); h.Add(pw.Amount); }
+            }
+        if (_selector.Pending is { } sel) { h.Add(sel.Options.Count); h.Add(sel.MinSelect); h.Add(sel.MaxSelect); }
+        return h.ToHashCode();
     }
 
     public string Describe()
@@ -401,6 +487,23 @@ public sealed class CombatSession
             return Writer.Buffer.AsSpan(0, Writer.BytePosition).ToArray();
         }
     }
+
+    static byte[]? _cachedBytes;
+    static SerializableRun? _cachedRun;
+
+    /// <summary>RunState.FromSerializable only reads the save, so the parsed object can be reused for the same base.</summary>
+    static SerializableRun DeserializeCached(byte[] bytes)
+    {
+        if (!ReferenceEquals(bytes, _cachedBytes) || _cachedRun == null || DisableRestoreShortcuts)
+        {
+            _cachedRun = DeserializeRun(bytes);
+            _cachedBytes = bytes;
+        }
+        return _cachedRun;
+    }
+
+    /// <summary>Turn off restore caches/shortcuts (for A/B fidelity checks).</summary>
+    public static bool DisableRestoreShortcuts = Environment.GetEnvironmentVariable("STS2SIM_NO_RESTORE_SHORTCUTS") == "1";
 
     public static SerializableRun DeserializeRun(byte[] bytes)
     {

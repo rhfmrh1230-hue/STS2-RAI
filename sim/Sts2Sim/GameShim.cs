@@ -37,6 +37,14 @@ public static class GameShim
             h.Patch(AccessTools.Method(asm.GetType($"MegaCrit.Sts2.Core.Models.Monsters.{t}", true), "BeforeDeath"), prefix: P(nameof(CompletedTaskPrefix)));
         h.Patch(AccessTools.Method(asm.GetType("MegaCrit.Sts2.Core.Models.Monsters.SoulNexus", true), "AfterDeath", [typeof(MegaCrit.Sts2.Core.Entities.Creatures.Creature)]), prefix: P(nameof(SkipPrefix)));
 
+        // --- performance (semantics-preserving) ---
+        // CombatState.Players: original builds 3 lists via LINQ (Concat/Where/Select) and is called ~100x per action.
+        if (Environment.GetEnvironmentVariable("STS2SIM_NO_PERF_PATCHES") != "1")
+        {
+            var csType = asm.GetType("MegaCrit.Sts2.Core.Combat.CombatState", true)!;
+            h.Patch(AccessTools.PropertyGetter(csType, "Players"), prefix: P(nameof(FastPlayersPrefix)));
+        }
+
         // Localization: no loc tables headless; text is cosmetic, return the key.
         var loc = asm.GetType("MegaCrit.Sts2.Core.Localization.LocString", true)!;
         h.Patch(AccessTools.Method(loc, "GetFormattedText"), prefix: P(nameof(LocKeyPrefix)));
@@ -54,6 +62,20 @@ public static class GameShim
     static HarmonyMethod P(string name) => new(typeof(GameShim).GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic));
 
     static bool SkipPrefix() => false;
+
+    static readonly AccessTools.FieldRef<MegaCrit.Sts2.Core.Combat.CombatState, List<MegaCrit.Sts2.Core.Entities.Creatures.Creature>> Allies =
+        AccessTools.FieldRefAccess<MegaCrit.Sts2.Core.Combat.CombatState, List<MegaCrit.Sts2.Core.Entities.Creatures.Creature>>("_allies");
+    static readonly AccessTools.FieldRef<MegaCrit.Sts2.Core.Combat.CombatState, List<MegaCrit.Sts2.Core.Entities.Creatures.Creature>> Enemies =
+        AccessTools.FieldRefAccess<MegaCrit.Sts2.Core.Combat.CombatState, List<MegaCrit.Sts2.Core.Entities.Creatures.Creature>>("_enemies");
+
+    static bool FastPlayersPrefix(MegaCrit.Sts2.Core.Combat.CombatState __instance, ref IReadOnlyList<MegaCrit.Sts2.Core.Entities.Players.Player> __result)
+    {
+        var list = new List<MegaCrit.Sts2.Core.Entities.Players.Player>(2);
+        foreach (var c in Allies(__instance)) if (c.Player != null) list.Add(c.Player);
+        foreach (var c in Enemies(__instance)) if (c.Player != null) list.Add(c.Player);
+        __result = list;
+        return false;
+    }
     static bool CompletedTaskPrefix(ref Task __result) { __result = Task.CompletedTask; return false; }
     static bool NewRunInitPrefix() => !SkipNewRunInit;
     static bool NoLinesPrefix(ref IEnumerable<MegaCrit.Sts2.Core.Localization.LocString> __result) { __result = []; return false; }

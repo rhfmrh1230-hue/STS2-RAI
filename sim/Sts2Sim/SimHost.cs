@@ -20,6 +20,8 @@ public static class SimHost
     public static long BootMs { get; private set; }
     /// <summary>Last few exceptions thrown inside game code (first-chance), for stall diagnostics.</summary>
     public static readonly Queue<string> RecentGameExceptions = new();
+    public static long FirstChanceCount;
+    public static Dictionary<string, int>? ExceptionTypes;
 
     public static void Boot(string? gameLibDir = null, bool verbose = false)
     {
@@ -51,6 +53,8 @@ public static class SimHost
         // exception vanishes; remember recent ones from game code so stalls can be diagnosed.
         AppDomain.CurrentDomain.FirstChanceException += (_, e) =>
         {
+            FirstChanceCount++;
+            if (ExceptionTypes != null) lock (ExceptionTypes) { var k = e.Exception.GetType().Name + ": " + e.Exception.Message.Split('\n')[0][..Math.Min(80, e.Exception.Message.Split('\n')[0].Length)]; ExceptionTypes[k] = ExceptionTypes.GetValueOrDefault(k) + 1; }
             if (e.Exception is OperationCanceledException or GodotUnavailableException) return;
             var st = e.Exception.StackTrace;
             if (st == null || !st.Contains("MegaCrit.Sts2")) return;

@@ -133,8 +133,11 @@ public static class GodotShim
     /// <summary>Full text of every game error log, in order (capped).</summary>
     public static readonly List<string> ErrorLog = new();
 
+    public static long PrintCount;
+
     static bool PrintPrefix(MethodBase __originalMethod, object[] __args)
     {
+        PrintCount++;
         if (__originalMethod.Name is "PrintErr" or "PushError")
         {
             var text = string.Concat(__args.SelectMany(a => a is object[] arr ? arr : [a]));
