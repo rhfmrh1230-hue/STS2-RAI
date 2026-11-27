@@ -1,0 +1,11 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>latest</LangVersion>
+    <!-- Local copy of the game's managed DLLs (gitignored; see sim/README.md) -->
+    <GameLib>$(MSBuildThisFileDirectory)../_gamelib</GameLib>
+  </PropertyGroup>
+</Project>

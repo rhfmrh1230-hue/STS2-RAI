@@ -1,11 +1,14 @@
 using System.Reflection;
 using HarmonyLib;
 
-namespace HeadlessProbe;
+namespace Sts2Sim;
 
 /// <summary>Patches to sts2.dll itself for subsystems irrelevant to simulation (saves, UI, platform).</summary>
 public static class GameShim
 {
+    /// <summary>When true, RunManager.SetUpTest skips new-run initialization (used when loading a saved run).</summary>
+    public static bool SkipNewRunInit;
+
     public static void Install()
     {
         var h = new Harmony("sts2rai.gameshim");
@@ -20,6 +23,8 @@ public static class GameShim
         h.Patch(AccessTools.Method(clh, "HasArg"), prefix: P(nameof(FalsePrefix)));
         h.Patch(AccessTools.Method(clh, "TryGetValue"), prefix: P(nameof(TryGetNullPrefix)));
         h.Patch(AccessTools.Method(clh, "GetValue"), prefix: P(nameof(NullStringPrefix)));
+
+        h.Patch(AccessTools.Method(asm.GetType("MegaCrit.Sts2.Core.Runs.RunManager", true), "InitializeNewRun"), prefix: P(nameof(NewRunInitPrefix)));
 
         // Speech bubbles: pure VFX, returns a node (null = none shown).
         h.Patch(AccessTools.Method(asm.GetType("MegaCrit.Sts2.Core.Commands.TalkCmd", true), "Play"), prefix: P(nameof(NullObjectPrefix)));
@@ -44,6 +49,7 @@ public static class GameShim
     static HarmonyMethod P(string name) => new(typeof(GameShim).GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic));
 
     static bool SkipPrefix() => false;
+    static bool NewRunInitPrefix() => !SkipNewRunInit;
     static bool NoLinesPrefix(ref IEnumerable<MegaCrit.Sts2.Core.Localization.LocString> __result) { __result = []; return false; }
     static bool NullObjectPrefix(ref object? __result) { __result = null; return false; }
     static bool LocKeyPrefix(MegaCrit.Sts2.Core.Localization.LocString __instance, ref string __result)

@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Sts2Sim/Sts2Sim.csproj" />
+    <!-- game types are used directly by the probe -->
+    <Reference Include="sts2"><HintPath>$(GameLib)/sts2.dll</HintPath></Reference>
+    <Reference Include="GodotSharp"><HintPath>$(GameLib)/GodotSharp.dll</HintPath></Reference>
+  </ItemGroup>
+</Project>

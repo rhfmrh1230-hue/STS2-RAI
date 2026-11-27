@@ -1,15 +1,55 @@
-# Headless STS2 simulator (feasibility probe)
+# Headless STS2 simulator
 
 Runs the real game logic (`sts2.dll`, .NET 9) in a plain console process — **no Godot engine, no window** —
-so combats can be simulated fast and deterministically for search / self-play.
+so combats can be simulated, snapshotted and replayed deterministically for search / self-play.
 
 Verified on game **v0.111.1** (2026-11-13 build):
 
 | Check | Result |
 |---|---|
-| Coverage sweep: 5 characters × 85 encounters × 6 seeds, random 25-card decks | 2550/2550 combats completed, 0 game errors, 505/596 cards exercised |
-| Determinism (same seed + same actions) | identical traces |
-| Speed (1 thread, random policy, Act 1 fights) | ~9 ms/combat incl. run setup ≈ 100 combats/s/thread |
+| Coverage sweep: 5 characters × 85 encounters × 3 seeds, random +15-card decks, 3 random potions | 1275/1275 combats completed, 0 game errors |
+| Snapshot fidelity: restore random prefixes, compare game checksum after every later action + outcome | 150 combats / 600 restores, 0 mismatches |
+| Determinism (same base + same actions) | identical game checksums (`NetFullCombatState`, the multiplayer desync hash) |
+| Cost (1 thread, unoptimized) | ~0.6 ms/action; restore ≈ 4 ms + 0.35 ms per replayed action |
+
+## Layout
+
+```
+sim/
+  Sts2Sim/            library
+    SimHost.cs        one-time boot (mirrors the game's OneTimeInitialization)
+    CombatSession.cs  step / snapshot / restore API  ← use this
+    GodotShim.cs      Harmony stubs for Godot statics + native-callback trap
+    FakeNatives.cs    managed Godot String/StringName/NodePath natives
+    GameShim.cs       patches for non-gameplay subsystems (saves, loc text, speech bubbles)
+    HeadlessLoop.cs   single-threaded SynchronizationContext (Godot main-thread stand-in)
+  Sts2Sim.Probe/      test driver: one | bench | sweep | snapshot
+```
+
+## API
+
+```csharp
+return HeadlessLoop.Run(async () =>
+{
+    SimHost.Boot();
+    var s = await CombatSession.Start(new CombatSetup("SEED1", "IRONCLAD", Ascension: 10, Encounter: "QUEEN_BOSS"));
+    while (!s.IsOver)
+    {
+        var actions = s.LegalActions();        // PlayCard(handIdx, targetCombatId) | UsePotion | EndTurn | Choose([...])
+        await s.Step(actions[0]);
+    }
+    var snap = s.Snapshot;                     // immutable: pre-combat run bytes + encounter + action list
+    var again = await CombatSession.Restore(snap with { Actions = snap.Actions.Take(5).ToImmutableList() });
+    return 0;
+});
+```
+
+- **Decisions**: `Decision == Play` (play phase proper) or `CardSelect` (a card/power asked to pick cards;
+  `PendingSelect` has options/min/max; answer with `Choose`). Selections are agent decisions, not random.
+- **Snapshot/restore** replays actions from the pre-combat save (the same approach as the game's own `CombatReplay`).
+  Game state is global, so there is **one live session per process**; starting/restoring supersedes the previous one.
+  Parallelize with processes.
+- `Checksum()` = the game's own full-combat-state hash; use it to verify fidelity.
 
 ## Setup (local only — game files are never committed)
 
@@ -20,34 +60,23 @@ mkdir -p _gamelib && cp "$G"/data_sts2_windows_x86_64/*.dll "$G"/release_info.js
 # optional, for reading game code: ilspycmd -p -o _decompiled/sts2 -r _gamelib _gamelib/sts2.dll
 ```
 
-`_gamelib/`, `_decompiled/`, `_userdata/` are gitignored. After a game patch, recopy the DLLs and rerun the sweep.
+`_gamelib/`, `_decompiled/`, `_userdata/` are gitignored. **After a game patch**: recopy the DLLs, then run the sweep and
+snapshot modes; any new Godot dependency shows up as a game error site or a native-trap stack.
 
 ## Run
 
 ```bash
-cd sim/HeadlessProbe && dotnet build -c Release
-dotnet bin/Release/net9.0/HeadlessProbe.dll                       # one logged combat
-PROBE_N=300 dotnet bin/Release/net9.0/HeadlessProbe.dll           # benchmark + determinism check
-PROBE_MODE=sweep PROBE_REPS=6 dotnet bin/Release/net9.0/HeadlessProbe.dll   # coverage sweep
-PROBE_MODE=one PROBE_CHAR=REGENT PROBE_ENC=QUEEN_BOSS PROBE_VERBOSE=1 dotnet bin/Release/net9.0/HeadlessProbe.dll
+cd sim && dotnet build Sts2Sim.sln -c Release
+P=Sts2Sim.Probe/bin/Release/net9.0/Sts2Sim.Probe.dll
+PROBE_MODE=one PROBE_CHAR=REGENT PROBE_ENC=QUEEN_BOSS dotnet $P       # one logged combat
+PROBE_MODE=bench dotnet $P                                            # throughput
+PROBE_MODE=sweep PROBE_REPS=3 PROBE_POTIONS=3 dotnet $P               # coverage (exit 1 on any failure/error)
+PROBE_MODE=snapshot PROBE_N=150 PROBE_POTIONS=3 dotnet $P             # restore fidelity
 ```
+`PROBE_VERBOSE=1` prints game logs.
 
-## How it works
+## Known gaps
 
-| File | Role |
-|---|---|
-| `GodotShim.cs` | Harmony stubs for Godot static APIs (`GD.Print`, `OS.*`, `Time`, file statics, `Callable.CallDeferred`); fills Godot's native callback table with a **trap** that prints the managed stack instead of segfaulting |
-| `FakeNatives.cs` | Managed implementations of Godot `String`/`StringName`/`NodePath` natives (interned, Godot memory layout) — needed because UI classes create `StringName`s in static fields |
-| `GameShim.cs` | Patches to `sts2.dll` for non-gameplay subsystems: save migrations, command line, localization text, speech bubbles |
-| `HeadlessLoop.cs` | Single-threaded `SynchronizationContext` standing in for Godot's main thread (determinism, no races); idle detection for hung awaits |
-| `Program.cs` | Boot sequence (mirrors `OneTimeInitialization`), test run setup via `RunState.CreateForTest` + `RunManager.SetUpTest`, combat driver, sweep/bench modes |
-
-Game hooks used: `TestMode.IsOn` (game skips VFX/waits), `NonInteractiveMode`, `RunManager.EnterRoomDebug`,
-`CardModel.TryManualPlay`, `EndPlayerTurnAction`, `CardSelectCmd.UseSelector`.
-
-## Known gaps (next steps)
-
-- Potions, relic choices, events, shops, map — not yet driven (only combat).
-- Singletons (`RunManager.Instance`, `CombatManager.Instance`) ⇒ one simulation per process; parallelize with processes.
-- No state clone/restore yet (needed for MCTS). Candidates: `RunState.FromSerializable` / `CombatReplay`.
-- Not yet validated against the real game (e.g. replay a recorded real combat and compare).
+- Not yet validated against the **real game** (next: replay `profile*/replays/latest.mcr` and compare checksums).
+- Out-of-combat (map, rewards, events, shops, rest sites) not yet driven.
+- Performance not yet profiled (log-string formatting, hook iteration and async overhead are suspects).

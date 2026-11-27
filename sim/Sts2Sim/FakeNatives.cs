@@ -1,7 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace HeadlessProbe;
+namespace Sts2Sim;
 
 /// <summary>
 /// Managed re-implementations of the few Godot natives that game logic touches incidentally

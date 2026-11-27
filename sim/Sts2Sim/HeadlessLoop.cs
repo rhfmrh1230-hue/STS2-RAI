@@ -1,6 +1,6 @@
 using System.Collections.Concurrent;
 
-namespace HeadlessProbe;
+namespace Sts2Sim;
 
 /// <summary>
 /// Single-threaded "main thread" standing in for Godot's main loop. All game async continuations

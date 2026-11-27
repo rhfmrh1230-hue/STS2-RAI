@@ -2,7 +2,7 @@ using System.Diagnostics;
 using System.Reflection;
 using HarmonyLib;
 
-namespace HeadlessProbe;
+namespace Sts2Sim;
 
 /// <summary>Thrown instead of segfaulting when game code calls a Godot native API we haven't stubbed.</summary>
 public sealed class GodotUnavailableException(string api) : Exception($"Godot API called headless: {api}");
