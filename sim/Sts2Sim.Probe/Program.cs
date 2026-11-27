@@ -113,6 +113,10 @@ static class Modes
         var fights = all.Where(f => (build == "all" || f.Build == build) && (only == null || f.Scenario.Name.Contains(only))).ToList();
         var shard = (Environment.GetEnvironmentVariable("PROBE_SHARD") ?? "0/1").Split('/').Select(int.Parse).ToArray();
         int limit = EnvInt("PROBE_LIMIT", int.MaxValue);
+        if (Environment.GetEnvironmentVariable("PROBE_SPLIT") is { } wantSplit) fights = fights.Where(f => SplitOf(f.Scenario.Name) == wantSplit).ToList();
+        int benchReps = EnvInt("PROBE_REPS", 1);
+        // repeat each fight with different shuffles (seed suffix) to reduce evaluation noise
+        fights = fights.SelectMany(f => Enumerable.Range(0, benchReps).Select(r => r == 0 ? f : f with { Scenario = f.Scenario with { Name = f.Scenario.Name + "#r" + r, Seed = f.Scenario.Seed + "#r" + r } })).ToList();
         var mine = fights.Where((_, i) => i % shard[1] == shard[0]).Take(limit).ToList();
         Console.Error.WriteLine($"[bots] {fights.Count} fights (build {build}), shard {shard[0]}/{shard[1]} -> {mine.Count}");
         var botNames = (Environment.GetEnvironmentVariable("BOTS") ?? "random,greedy,beam").Split(',');
