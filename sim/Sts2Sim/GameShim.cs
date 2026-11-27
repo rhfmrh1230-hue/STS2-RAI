@@ -32,6 +32,11 @@ public static class GameShim
         // Fake Merchant flavour lines read loc tables directly.
         h.Patch(AccessTools.Method(asm.GetType("MegaCrit.Sts2.Core.Models.Monsters.FakeMerchantMonster", true), "GetLinesForMove"), prefix: P(nameof(NoLinesPrefix)));
 
+        // Monster death VFX/audio that dereference UI singletons without null checks (Kaiser Crab arms, Soul Nexus).
+        foreach (var t in new[] { "Rocket", "Crusher" })
+            h.Patch(AccessTools.Method(asm.GetType($"MegaCrit.Sts2.Core.Models.Monsters.{t}", true), "BeforeDeath"), prefix: P(nameof(CompletedTaskPrefix)));
+        h.Patch(AccessTools.Method(asm.GetType("MegaCrit.Sts2.Core.Models.Monsters.SoulNexus", true), "AfterDeath", [typeof(MegaCrit.Sts2.Core.Entities.Creatures.Creature)]), prefix: P(nameof(SkipPrefix)));
+
         // Localization: no loc tables headless; text is cosmetic, return the key.
         var loc = asm.GetType("MegaCrit.Sts2.Core.Localization.LocString", true)!;
         h.Patch(AccessTools.Method(loc, "GetFormattedText"), prefix: P(nameof(LocKeyPrefix)));
@@ -49,6 +54,7 @@ public static class GameShim
     static HarmonyMethod P(string name) => new(typeof(GameShim).GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic));
 
     static bool SkipPrefix() => false;
+    static bool CompletedTaskPrefix(ref Task __result) { __result = Task.CompletedTask; return false; }
     static bool NewRunInitPrefix() => !SkipNewRunInit;
     static bool NoLinesPrefix(ref IEnumerable<MegaCrit.Sts2.Core.Localization.LocString> __result) { __result = []; return false; }
     static bool NullObjectPrefix(ref object? __result) { __result = null; return false; }

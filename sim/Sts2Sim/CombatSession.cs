@@ -119,6 +119,29 @@ public sealed class CombatSession
         return FromRun(SerializeRun(RunManager.Instance.ToSave(null)), encounter);
     }
 
+    /// <summary>
+    /// Start a combat with an explicit player loadout (e.g. reconstructed from run history). A fresh test run supplies
+    /// the run-level state (seeded RNG, acts, grab bags); the player's deck/relics/potions/HP are replaced in its save.
+    /// </summary>
+    public static Task<CombatSession> StartWithLoadout(string character, int ascension, string seed, string encounter, Loadout loadout)
+    {
+        ResetGlobals();
+        var player = Player.CreateForNewRun(ModelDb.AllCharacters.First(c => c.Id.Entry == character), UnlockState.all, 1uL);
+        var run = RunState.CreateForTest(players: [player], ascensionLevel: ascension, seed: seed);
+        LocalContext.NetId = 1;
+        RunManager.Instance.SetUpTest(run, new NetSingleplayerGameService());
+        RunManager.Instance.GenerateRooms();
+        var save = RunManager.Instance.ToSave(null);
+        var sp = save.Players[0];
+        sp.Deck = [.. loadout.Deck];
+        sp.Relics = [.. loadout.Relics];
+        sp.Potions = [.. loadout.Potions];
+        sp.MaxPotionSlotCount = loadout.MaxPotionSlots;
+        sp.MaxHp = loadout.MaxHp;
+        sp.CurrentHp = loadout.CurrentHp;
+        return FromRun(SerializeRun(save), encounter);
+    }
+
     /// <summary>Start a combat against <paramref name="encounterId"/> from a serialized pre-combat run.</summary>
     public static async Task<CombatSession> FromRun(byte[] baseRun, string encounterId)
     {
@@ -145,6 +168,7 @@ public sealed class CombatSession
     {
         var s = await FromRun(snapshot.BaseRun, snapshot.EncounterId);
         foreach (var a in snapshot.Actions) await s.Step(a);
+        s.Snapshot = snapshot; // value-equal; keep the caller's instance so reference checks work
         return s;
     }
 
@@ -237,7 +261,7 @@ public sealed class CombatSession
                 Decision = DecisionKind.Play;
                 return;
             }
-            if (spins > MaxSpins) throw new SimStuckException($"no decision after {MaxSpins} loop turns: {Describe()}");
+            if (spins > MaxSpins) throw new SimStuckException($"no decision after {MaxSpins} loop turns: {Describe()} | {Internals()}");
             await Task.Yield();
         }
     }
@@ -247,6 +271,9 @@ public sealed class CombatSession
     {
         if (_cleanedUp) return;
         _cleanedUp = true;
+        // An abandoned session may have the game awaiting a card selection; cancel it so that combat's turn loop
+        // ends (the next combat's turn loop waits for the previous one to finish).
+        _selector.Abandon();
         _selectorScope.Dispose();
     }
 
@@ -309,6 +336,19 @@ public sealed class CombatSession
     /// <summary>Game's own full-state checksum (same one multiplayer uses to detect desyncs).</summary>
     public uint Checksum() => RunManager.Instance.ChecksumTracker.GenerateChecksum(NetFullCombatState.FromRun(Run, null));
 
+    /// <summary>Engine-level state for diagnosing stalls.</summary>
+    public string Internals()
+    {
+        var cm = CombatManager.Instance;
+        var rm = RunManager.Instance;
+        var cur = rm.ActionExecutor.CurrentlyRunningAction;
+        return $"side={State?.CurrentSide} phase={Player.PlayerCombatState?.Phase} sync={rm.ActionQueueSynchronizer.CombatState} " +
+               $"disabled={cm.PlayerActionsDisabled} starting={cm.IsStarting} ending={cm.IsOverOrEnding} endP1={cm.EndingPlayerTurnPhaseOne} endP2={cm.EndingPlayerTurnPhaseTwo} " +
+               $"exec(running={rm.ActionExecutor.IsRunning} paused={rm.ActionExecutor.IsPaused} current={cur}:{cur?.State}) " +
+               $"selector(ours={ReferenceEquals(CardSelectCmd.Selector, _selector)} pending={_selector.Pending != null}) live={ReferenceEquals(Live, this)} " +
+               $"recentGameExceptions=[{string.Join(" || ", SimHost.RecentGameExceptions)}]";
+    }
+
     public string Describe()
     {
         var cs = State;
@@ -364,6 +404,14 @@ sealed class SimCardSelector : ICardSelector
         Pending = null;
         _tcs = null;
         tcs.SetResult(indices.Select(i => p.Options[i]).ToList());
+    }
+
+    public void Abandon()
+    {
+        var tcs = _tcs;
+        Pending = null;
+        _tcs = null;
+        tcs?.TrySetCanceled();
     }
 
     // Card rewards are out-of-combat; not driven by CombatSession.

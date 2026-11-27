@@ -18,6 +18,8 @@ public static class SimHost
 {
     public static bool Booted { get; private set; }
     public static long BootMs { get; private set; }
+    /// <summary>Last few exceptions thrown inside game code (first-chance), for stall diagnostics.</summary>
+    public static readonly Queue<string> RecentGameExceptions = new();
 
     public static void Boot(string? gameLibDir = null, bool verbose = false)
     {
@@ -45,6 +47,19 @@ public static class SimHost
         saves.PrefsSave.FastMode = FastModeType.Instant;
         typeof(SaveManager).GetField("_currentProfileId", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(saves, (int?)0);
 
+        // Game code sometimes throws inside fire-and-forget tasks (e.g. a UI singleton dereferenced headless) and the
+        // exception vanishes; remember recent ones from game code so stalls can be diagnosed.
+        AppDomain.CurrentDomain.FirstChanceException += (_, e) =>
+        {
+            if (e.Exception is OperationCanceledException or GodotUnavailableException) return;
+            var st = e.Exception.StackTrace;
+            if (st == null || !st.Contains("MegaCrit.Sts2")) return;
+            lock (RecentGameExceptions)
+            {
+                RecentGameExceptions.Enqueue($"{e.Exception.GetType().Name}: {e.Exception.Message} @ {st.Split('\n').FirstOrDefault(l => l.Contains("MegaCrit"))?.Trim()}");
+                while (RecentGameExceptions.Count > 5) RecentGameExceptions.Dequeue();
+            }
+        };
         Booted = true;
         BootMs = sw.ElapsedMilliseconds;
     }

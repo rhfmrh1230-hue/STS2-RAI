@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Diagnostics;
 using MegaCrit.Sts2.Core.Models;
 using Sts2Sim;
+using Sts2Sim.Bots;
 
 // Test driver for the headless simulator. Modes (env PROBE_MODE): one | bench | sweep | snapshot
 return HeadlessLoop.Run(async () =>
@@ -15,6 +16,8 @@ return HeadlessLoop.Run(async () =>
         "sweep" => await Modes.Sweep(),
         "snapshot" => await Modes.SnapshotTest(),
         "replay" => await Modes.Replay(),
+        "bots" => await Modes.Bots(),
+        "fights" => Modes.Fights(),
         var m => throw new ArgumentException($"unknown PROBE_MODE {m}"),
     };
 });
@@ -85,6 +88,61 @@ static class Modes
             if (r.Divergences.Count > 0 || r.OtherErrors.Count > 0) bad++;
         }
         return bad == 0 ? 0 : 1;
+    }
+
+    /// <summary>
+    /// Benchmark bots on the fights that ended the user's lost runs (from run history).
+    /// Env: BOTS=random,greedy,beam  PROBE_SHARD=k/N  PROBE_LIMIT=n. Prints one "RESULT {json}" line per (bot, scenario).
+    /// </summary>
+    public static async Task<int> Bots()
+    {
+        var all = RunHistoryScenarios.AllFights(RunHistoryScenarios.FindHistoryFiles(Environment.GetEnvironmentVariable("PROBE_HISTORY")), out _);
+        string build = Environment.GetEnvironmentVariable("PROBE_BUILD") ?? "v0.111.1";
+        string? only = Environment.GetEnvironmentVariable("PROBE_SCENARIO");
+        var fights = all.Where(f => (build == "all" || f.Build == build) && (only == null || f.Scenario.Name.Contains(only))).ToList();
+        var shard = (Environment.GetEnvironmentVariable("PROBE_SHARD") ?? "0/1").Split('/').Select(int.Parse).ToArray();
+        int limit = EnvInt("PROBE_LIMIT", int.MaxValue);
+        var mine = fights.Where((_, i) => i % shard[1] == shard[0]).Take(limit).ToList();
+        Console.Error.WriteLine($"[bots] {fights.Count} fights (build {build}), shard {shard[0]}/{shard[1]} -> {mine.Count}");
+        var botNames = (Environment.GetEnvironmentVariable("BOTS") ?? "random,greedy,beam").Split(',');
+        foreach (var f in mine)
+            foreach (var bn in botNames)
+            {
+                ICombatBot bot = bn switch
+                {
+                    "random" => new RandomBot(f.Scenario.Name.GetHashCode()),
+                    "greedy" => new BeamBot(width: 1, verify: 0),
+                    "beam" => new BeamBot(),
+                    "beamwide" => new BeamBot(width: 12, verify: 8, maxNodes: 1500),
+                    _ => throw new ArgumentException(bn),
+                };
+                var r = await BotRunner.PlayCombat(bot, f.Scenario);
+                Console.WriteLine("RESULT " + System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    bot = bot.Name, scenario = f.Scenario.Name, character = f.Scenario.Character, encounter = f.Scenario.Encounter,
+                    room = f.RoomType, act = f.Act, startHp = f.Scenario.Loadout.CurrentHp, maxHp = f.Scenario.Loadout.MaxHp,
+                    humanHpAfter = f.HumanHpAfter, humanDied = f.HumanDied,
+                    won = r.Won, hp = r.Hp, turns = r.Turns, actions = r.Actions, ms = Math.Round(r.Ms), error = r.Error,
+                }));
+            }
+        return 0;
+    }
+
+    public static int Fights()
+    {
+        var fights = RunHistoryScenarios.AllFights(RunHistoryScenarios.FindHistoryFiles(Environment.GetEnvironmentVariable("PROBE_HISTORY")), out var skipped);
+        Console.WriteLine($"[fights] {fights.Count} fights, {skipped.Count} skipped");
+        foreach (var g in fights.GroupBy(f => f.Build).OrderByDescending(g => g.Count()))
+            Console.WriteLine($"  {g.Key}: {g.Count()} fights, {g.Count(f => f.HumanDied)} deaths, avg human dmg {g.Average(f => f.HumanDamageTaken):F1}");
+        foreach (var sk in skipped.GroupBy(s => s[(s.IndexOf(": ") + 2)..]).OrderByDescending(g => g.Count()).Take(8)) Console.WriteLine($"  skip x{sk.Count()}: {sk.Key}");
+        // sanity: first fights of one run, deck size growth
+        var run = fights.First().Scenario.Name.Split('@')[0];
+        foreach (var f in fights.Where(f => f.Scenario.Name.StartsWith(run)).Take(12))
+            Console.WriteLine($"  {f.Scenario.Name} act{f.Act} {f.RoomType} hp {f.Scenario.Loadout.CurrentHp}/{f.Scenario.Loadout.MaxHp} deck={f.Scenario.Loadout.Deck.Count} " +
+                $"(+{f.Scenario.Loadout.Deck.Count(c => c.CurrentUpgradeLevel > 0)} upg) relics={f.Scenario.Loadout.Relics.Count} potions={f.Scenario.Loadout.Potions.Count} humanDmg={f.HumanDamageTaken}{(f.HumanDied ? " DIED" : "")}");
+        var first = fights.First();
+        Console.WriteLine("  first fight deck: " + string.Join(",", first.Scenario.Loadout.Deck.Select(c => c.Id!.Entry + (c.CurrentUpgradeLevel > 0 ? "+" : ""))));
+        return 0;
     }
 
     public static async Task<int> One()
