@@ -428,6 +428,8 @@ static class Modes
         "oracle10f" => new OracleBot(frontier: 10, linesPerNode: 6, threatTurns: 3),
         "oracle10v" => new OracleBot(frontier: 10, linesPerNode: 6, value: ValueFn()),
         "oracle10fv" => new OracleBot(frontier: 10, linesPerNode: 6, threatTurns: 3, value: ValueFn(), threatWeight: 0.3),
+        "oracle10fnv" => new OracleBot(frontier: 10, linesPerNode: 6, threatTurns: 3, threatWeight: 0.3, policy: NetModel(), netLines: 4, value: ValueFn()),
+        "oracle10fn" => new OracleBot(frontier: 10, linesPerNode: 6, threatTurns: 3, policy: NetModel(), netLines: 4),
         "oraclen" => new OracleBot(policy: NetModel(), netLines: 4),
         "oracle10n" => new OracleBot(frontier: 10, linesPerNode: 6, policy: NetModel(), netLines: 6),
         "rolldj8" => new BeamBot(width: 8, weights: new HeuristicWeights(JunkCard: 3), rolloutSeeds: 8, rolloutTurns: 2) { Diverse = true },
@@ -458,7 +460,7 @@ static class Modes
             : allRuns.Where((_, i) => i % shard[1] == shard[0]).ToList();
         string? teachDir = Environment.GetEnvironmentVariable("TEACH_OUT");
         using StreamWriter? teach = teachDir == null ? null : new StreamWriter(new System.IO.Compression.GZipStream(
-            File.Create(Path.Combine(Directory.CreateDirectory(teachDir).FullName, $"gauntlet_{botName}_{shard[0]}.jsonl.gz")), System.IO.Compression.CompressionLevel.Fastest));
+            File.Create(Path.Combine(Directory.CreateDirectory(teachDir).FullName, $"gauntlet_{botName}_{shard[0]}_{Environment.ProcessId}.jsonl.gz")), System.IO.Compression.CompressionLevel.Fastest));
         bool sameSeed = Environment.GetEnvironmentVariable("GAUNTLET_SEED") != "0";
         var files = RunHistoryScenarios.FindHistoryFiles(Environment.GetEnvironmentVariable("PROBE_HISTORY")).ToDictionary(Path.GetFileNameWithoutExtension, x => x);
         foreach (var run in runs)

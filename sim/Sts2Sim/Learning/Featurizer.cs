@@ -144,10 +144,20 @@ public static class Featurizer
         int skipped = 0;
         foreach (var path in inputs)
         {
-            using var gz = new System.IO.Compression.GZipStream(File.OpenRead(path), System.IO.Compression.CompressionMode.Decompress);
+            using var gz = new System.IO.Compression.GZipStream(File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite), System.IO.Compression.CompressionMode.Decompress);
             using var rd = new StreamReader(gz);
-            for (string? line; (line = rd.ReadLine()) != null;)
+            // files still being written (or cut off) end mid-stream: keep every complete line before that point
+            string? NextLine()
             {
+                try { return rd.ReadLine(); }
+                catch (Exception e) when (e is InvalidDataException or IOException) { Console.Error.WriteLine($"[featurize] {Path.GetFileName(path)}: truncated, kept earlier lines"); return null; }
+            }
+            for (string? line; (line = NextLine()) != null;)
+            {
+                if (line.Length == 0 || line[0] != '{') continue;
+                JsonDocument? probe = null;
+                try { probe = JsonDocument.Parse(line.EndsWith("}}") ? line : line + "}"); } catch (JsonException) { break; } // partial last line
+                probe.Dispose();
                 // generator v1 omitted the final closing brace of each line; accept both
                 if (!line.EndsWith("}}")) line += "}";
                 using var doc = JsonDocument.Parse(line);

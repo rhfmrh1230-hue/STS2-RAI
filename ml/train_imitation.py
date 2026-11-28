@@ -46,6 +46,7 @@ def main():
     ap.add_argument("--lr", type=float, default=3e-4); ap.add_argument("--value_w", type=float, default=0.25)
     ap.add_argument("--wd", type=float, default=0.02)
     ap.add_argument("--init", default=None)
+    ap.add_argument("--arch", default="mlp", choices=["mlp", "tf"])
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -58,7 +59,12 @@ def main():
     if len(test_idx) == 0:  # tiny smoke datasets
         test_idx = train_idx
     print(f"samples {meta['samples']} train {len(train_idx)} test {len(test_idx)} device {device}")
-    net = Net(load_vocab(args.vocab)).to(device)
+    if args.arch == "tf":
+        from sts2ml.model_tf import TfNet
+        net = TfNet(load_vocab(args.vocab)).to(device)
+    else:
+        net = Net(load_vocab(args.vocab)).to(device)
+    print(f"arch {args.arch}: {sum(p.numel() for p in net.parameters()) / 1e6:.2f}M parameters")
     if args.init:
         load_compatible(net, torch.load(args.init, map_location=device))
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=args.wd)

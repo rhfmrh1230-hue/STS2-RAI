@@ -22,7 +22,12 @@ class Wrapper(torch.nn.Module):
 
 
 def main(model_pt, vocab, data_dir, out):
-    net = Net(load_vocab(vocab))
+    sd = torch.load(model_pt, map_location="cpu")
+    if any(k.startswith("tf.") for k in sd):  # transformer variant (sts2ml/model_tf.py)
+        from sts2ml.model_tf import TfNet
+        net = TfNet(load_vocab(vocab))
+    else:
+        net = Net(load_vocab(vocab))
     skipped = load_compatible(net, torch.load(model_pt, map_location="cpu"))
     if skipped:
         print("note: freshly initialised (shape changed):", skipped)

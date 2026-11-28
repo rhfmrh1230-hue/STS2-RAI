@@ -9,7 +9,7 @@ P="${PROBE_DLL:-$ROOT/_userdata/build_dev/Sts2Sim.Probe.dll}"
 rm -rf "$O"; mkdir -p "$O"
 export PROBE_MODE=bots PROBE_QUEUE="$O/queue" PROBE_BUILD="${PROBE_BUILD:-all}"
 for k in $(seq 0 $((J - 1))); do
-  (cd "$ROOT" && nohup "$HOME/.dotnet/dotnet" "$P" > "$O/$k.out" 2> "$O/$k.err") &
+  (cd "$ROOT" && exec nohup "$HOME/.dotnet/dotnet" "$P" > "$O/$k.out" 2> "$O/$k.err") &
   echo $! >> "$O/pids"
 done
 echo "started $J workers -> $O"

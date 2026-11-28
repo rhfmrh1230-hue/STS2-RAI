@@ -41,11 +41,34 @@ public static class SeedReplay
             RunManager.Instance.SetUpTest(run, new NetSingleplayerGameService());
             RunManager.Instance.GenerateRooms();
             int floorBase = 0, paths = 1;
+            var added = new HashSet<MegaCrit.Sts2.Core.Saves.Runs.SerializableRelic>();
+            var addedCards = new HashSet<(int floor, ModelId id)>();
             for (int ai = 0; ai < h.MapPointHistory.Count && ai < run.Acts.Count; ai++)
             {
                 run.CurrentActIndex = ai;
-                var map = run.Act.CreateMap(run, replaceTreasureWithElites: false);
                 var want = h.MapPointHistory[ai].Select(e => e.MapPointType).ToList();
+                // relics held when this act's map is generated (incl. the act-start ancient's pick, e.g. Golden Compass
+                // regenerates the map on pickup): their map hooks run exactly as in RunManager.GenerateMap
+                foreach (var rel in p.Relics.Where(r => (r.FloorAddedToDeck ?? 0) <= floorBase + 1 && r.Id != null && !added.Contains(r)))
+                {
+                    added.Add(rel);
+                    if (ModelDb.GetByIdOrNull<RelicModel>(rel.Id!) is { } model) player.AddRelicInternal(model.ToMutable(), -1, silent: true);
+                }
+                // map-changing cards held at this act's start (Spoils Map from an act-1 event replaces act 2's map)
+                foreach (var (floor, id) in MapCards(h).Where(c => c.floor <= floorBase + 1 && !addedCards.Contains(c)).ToList())
+                {
+                    addedCards.Add((floor, id));
+                    if (ModelDb.GetByIdOrNull<CardModel>(id) is { } cm)
+                    {
+                        var card = cm.ToMutable();
+                        player.Deck.AddInternal(card, -1, silent: true);
+                        run.AddCard(card, player);
+                        card.AfterCreated();
+                    }
+                }
+                // same hook chain as RunManager.GenerateMap (ModifyGeneratedMap also runs ModifyGeneratedMapLate)
+                var map = MegaCrit.Sts2.Core.Hooks.Hook.ModifyGeneratedMap(run, run.Act.CreateMap(run, replaceTreasureWithElites: false), ai);
+
                 var found = new List<List<MapPoint>>();
                 void Dfs(MapPoint at, List<MapPoint> path)
                 {
@@ -56,8 +79,19 @@ public static class SeedReplay
                     else foreach (var c in at.Children.OrderBy(c => c.coord.col)) Dfs(c, path);
                     path.RemoveAt(path.Count - 1);
                 }
+                int deepest = 0; string? atDeepest = null;
+                void Probe(MapPoint at, int depth)
+                {
+                    if (depth >= want.Count || !Matches(at.PointType, want[depth])) return;
+                    if (depth + 1 > deepest) { deepest = depth + 1; atDeepest = depth + 1 < want.Count ? $"recorded {want[depth + 1]}, map offers {string.Join("/", at.Children.Select(c => c.PointType))}" : "end"; }
+                    foreach (var c in at.Children) Probe(c, depth + 1);
+                }
                 Dfs(map.StartingMapPoint, []);
-                if (found.Count == 0) return new PathResult(floors, 0, $"act {ai + 1}: no map path matches the recorded rooms ({string.Join(",", want)})");
+                if (found.Count == 0)
+                {
+                    Probe(map.StartingMapPoint, 0);
+                    return new PathResult(floors, 0, $"act {ai + 1}: no map path matches the recorded rooms: matched {deepest}/{want.Count} floors, then {atDeepest} (start {map.StartingMapPoint.PointType}, recorded start {want[0]})");
+                }
                 paths *= found.Count;
                 var path = found[0];
                 for (int k = 0; k < path.Count; k++)
@@ -67,6 +101,22 @@ public static class SeedReplay
             return new PathResult(floors, paths, null);
         }
         catch (Exception e) { return new PathResult(floors, 0, $"{e.GetType().Name}: {e.Message.Split('\n')[0]}"); }
+    }
+
+    static readonly HashSet<string> MapCardIds = ["SPOILS_MAP"];
+
+    /// <summary>Map-changing cards gained during the run: (floor gained, card id).</summary>
+    static IEnumerable<(int floor, ModelId id)> MapCards(RunHistory h)
+    {
+        int floor = 0;
+        foreach (var act in h.MapPointHistory)
+            foreach (var e in act)
+            {
+                floor++;
+                if (e.PlayerStats.Count == 0) continue;
+                foreach (var c in e.PlayerStats[0].CardsGained)
+                    if (c.Id is { } id && MapCardIds.Contains(id.Entry)) yield return (floor, id);
+            }
     }
 
     /// <summary>"?" rooms are recorded as what they turned out to be (monster, event, shop...) on the map's Unknown point.</summary>
