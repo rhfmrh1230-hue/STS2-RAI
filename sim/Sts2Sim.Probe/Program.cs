@@ -28,6 +28,7 @@ return HeadlessLoop.Run(async () =>
         "rewardeval" => await Modes.RewardEval(),
         "gauntlet" => await Modes.Gauntlet(),
         "trace" => await Modes.Trace(),
+        "seedpath" => Modes.SeedPath(),
         "featurize" => Modes.Featurize(),
         "selfplay" => await Modes.SelfPlayMode(),
         "xit" => await Modes.XitMode(),
@@ -449,14 +450,28 @@ static class Modes
         string build = Environment.GetEnvironmentVariable("PROBE_BUILD") ?? "all";
         var shard = (Environment.GetEnvironmentVariable("PROBE_SHARD") ?? "0/1").Split('/').Select(int.Parse).ToArray();
         string botName = Environment.GetEnvironmentVariable("BOTS") ?? "rollout";
-        var runs = all.Where(f => build == "all" || f.Build == build).GroupBy(f => f.Scenario.Name.Split('@')[0]).OrderBy(g => g.Key)
-            .Where((_, i) => i % shard[1] == shard[0]).ToList();
+        var allRuns = all.Where(f => build == "all" || f.Build == build).GroupBy(f => f.Scenario.Name.Split('@')[0]).OrderBy(g => g.Key).ToList();
+        string? gq = Environment.GetEnvironmentVariable("PROBE_QUEUE");
+        // queue mode: longest runs first, each process claims the next unclaimed run
+        IEnumerable<IGrouping<string, RunHistoryScenarios.HistoryFight>> runs = gq != null
+            ? allRuns.Select((g, i) => (g, i)).OrderByDescending(x => x.g.Count()).Where(x => TryClaim(gq, x.i)).Select(x => x.g)
+            : allRuns.Where((_, i) => i % shard[1] == shard[0]).ToList();
         string? teachDir = Environment.GetEnvironmentVariable("TEACH_OUT");
         using StreamWriter? teach = teachDir == null ? null : new StreamWriter(new System.IO.Compression.GZipStream(
             File.Create(Path.Combine(Directory.CreateDirectory(teachDir).FullName, $"gauntlet_{botName}_{shard[0]}.jsonl.gz")), System.IO.Compression.CompressionLevel.Fastest));
+        bool sameSeed = Environment.GetEnvironmentVariable("GAUNTLET_SEED") != "0";
+        var files = RunHistoryScenarios.FindHistoryFiles(Environment.GetEnvironmentVariable("PROBE_HISTORY")).ToDictionary(Path.GetFileNameWithoutExtension, x => x);
         foreach (var run in runs)
         {
             var fights = run.OrderBy(f => f.Floor).ToList();
+            // same-seed reconstruction: the run's real seed + each fight's map coordinate => the human's monster rolls
+            string? seed = null; SeedReplay.PathResult? path = null;
+            if (sameSeed && files.TryGetValue(run.Key, out var file))
+            {
+                var hist = RunHistoryScenarios.Load(file);
+                path = SeedReplay.FindPath(hist);
+                if (path.Floors.Count > 0) seed = hist.Seed; // acts whose map matched (a later act may fail to match)
+            }
             bool humanWon = !fights.Any(f => f.HumanDied);
             double gap = 0; // human HP after the previous fight minus bot HP after it
             int survived = 0, botDiedFloor = -1;
@@ -468,6 +483,8 @@ static class Modes
                 int enter = (int)Math.Min(lo.MaxHp, Math.Round(lo.CurrentHp - gap));
                 if (enter <= 0) { botDiedFloor = f.Floor; break; }
                 var sc = f.Scenario with { Loadout = lo with { CurrentHp = enter } };
+                if (seed != null && path!.Offset(f.Floor) is { } off) { sc = sc with { Seed = seed }; GameShim.MonsterRngOffset = off; }
+                else GameShim.MonsterRngOffset = null;
                 ICombatBot bot = MakeBot(botName);
                 if (teach != null) bot = new Sts2Sim.Learning.RecordingTeacherBot(bot, teach, $"g_{f.Scenario.Name}");
                 var r = await BotRunner.PlayCombat(bot, sc);
@@ -481,7 +498,8 @@ static class Modes
             }
             Console.WriteLine("GAUNTLET " + System.Text.Json.JsonSerializer.Serialize(new { run = run.Key, character = fights[0].Scenario.Character, asc = fights[0].Scenario.Ascension,
                 humanWon, fights = fights.Count, survived, cleared = botDiedFloor < 0, botDiedFloor, humanLastFloor = fights[^1].Floor,
-                botLoss, humanLoss, minutes = Math.Round(sw.Elapsed.TotalMinutes, 1), bot = botName }));
+                botLoss, humanLoss, minutes = Math.Round(sw.Elapsed.TotalMinutes, 1), bot = botName, sameSeed = seed != null, paths = path?.Paths ?? 0, seededFloors = path?.Floors.Count ?? 0, pathError = path?.Error }));
+            GameShim.MonsterRngOffset = null;
         }
         return 0;
     }
@@ -510,6 +528,28 @@ static class Modes
             Console.WriteLine("   played: " + string.Join(" | ", acts));
         }
         Console.WriteLine($"[trace] {(s.Won ? "WON" : "LOST")} hp {s.Player.Creature.CurrentHp}: {s.Describe()}");
+        return 0;
+    }
+
+    /// <summary>Same-seed map path reconstruction for every history run (PROBE_HISTORY): matched paths / errors.</summary>
+    public static int SeedPath()
+    {
+        int ok = 0, amb = 0, bad = 0;
+        var errs = new Dictionary<string, int>();
+        foreach (var file in RunHistoryScenarios.FindHistoryFiles(Environment.GetEnvironmentVariable("PROBE_HISTORY")))
+        {
+            MegaCrit.Sts2.Core.Runs.RunHistory h;
+            try { h = RunHistoryScenarios.Load(file); } catch { continue; }
+            if (h.Players.Count != 1) continue;
+            var r = SeedReplay.FindPath(h);
+            if (r.Error != null) { bad++; var k = r.Error.Length > 60 ? r.Error[..60] : r.Error; errs[k] = errs.GetValueOrDefault(k) + 1; }
+            else if (r.Paths > 1) amb++; else ok++;
+            if (Environment.GetEnvironmentVariable("SP_VERBOSE") == "1") Console.WriteLine($"  {Path.GetFileName(file)} {h.BuildId} paths={r.Paths} {r.Error}");
+            if (Environment.GetEnvironmentVariable("SP_FLOORS") == "1")
+                foreach (var c in r.Floors.Values.OrderBy(c => c.Floor)) Console.WriteLine($"    F{c.Floor} act{c.Act + 1} ({c.Col},{c.Row})");
+        }
+        Console.WriteLine($"[seedpath] unique {ok}, ambiguous {amb}, failed {bad}");
+        foreach (var (k, v) in errs.OrderByDescending(x => x.Value).Take(8)) Console.WriteLine($"  x{v} {k}");
         return 0;
     }
 

@@ -35,6 +35,8 @@ public static class GameShim
         var cardDb = asm.GetType("MegaCrit.Sts2.Core.GameActions.Multiplayer.NetCombatCardDb", true)!;
         _cardDbEnd = AccessTools.Method(cardDb, "OnCombatEnded");
         h.Patch(AccessTools.Method(cardDb, "StartCombat"), prefix: P(nameof(CardDbStartPrefix)));
+        // same-seed reconstruction (SeedReplay): reseed monster AI like the game does at the recorded map coordinate
+        h.Patch(AccessTools.Method(typeof(MegaCrit.Sts2.Core.Combat.CombatState), "CreateCreature"), postfix: P(nameof(CreateCreaturePostfix)));
 
         // Speech bubbles: pure VFX, returns a node (null = none shown).
         h.Patch(AccessTools.Method(asm.GetType("MegaCrit.Sts2.Core.Commands.TalkCmd", true), "Play"), prefix: P(nameof(NullObjectPrefix)));
@@ -76,6 +78,17 @@ public static class GameShim
     }
 
     static HarmonyMethod P(string name) => new(typeof(GameShim).GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic));
+
+    /// <summary>When set: map column + row + act index of the fight being reconstructed (see <see cref="SeedReplay"/>).</summary>
+    public static long? MonsterRngOffset;
+    static readonly bool SeedDebug = Environment.GetEnvironmentVariable("SEED_DEBUG") == "1";
+
+    static void CreateCreaturePostfix(MegaCrit.Sts2.Core.Combat.CombatState __instance, MegaCrit.Sts2.Core.Entities.Creatures.Creature __result)
+    {
+        if (SeedDebug) Console.WriteLine($"[seeddbg] seed={__instance.RunState.Rng.StringSeed} act={__instance.RunState.CurrentActIndex} coord={__instance.RunState.CurrentMapCoord?.col},{__instance.RunState.CurrentMapCoord?.row} id={__result.CombatId} offsetOverride={MonsterRngOffset} visited={string.Join(" ", ((MegaCrit.Sts2.Core.Runs.RunState)__instance.RunState).VisitedMapCoords.Select(c => $"({c.col},{c.row})"))}");
+        if (MonsterRngOffset is not { } off || __result.Monster is not { } m || __result.CombatId is not { } id) return;
+        m.Rng = new MegaCrit.Sts2.Core.Random.Rng((ulong)((long)__instance.RunState.Rng.Seed + off + id));
+    }
 
     static System.Reflection.MethodInfo? _cardDbEnd;
     static void CardDbStartPrefix(object __instance) => _cardDbEnd?.Invoke(__instance, [null]);
