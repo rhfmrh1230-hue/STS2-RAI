@@ -43,6 +43,8 @@ public static class RunFeatures
     public static int RestTok(string id) => RestBase + 1 + (int)((uint)StableHash(id) % 30);
     public static int SpecialTok(int k) => SpecialBase + k;
     public static int EventTok(string key) => EventBase + 1 + (int)((uint)StableHash(key) % EventBuckets);
+    /// <summary>Ancient options are relics: the relic token when the key is a relic id, else a hashed event token.</summary>
+    public static int AncientTok(string key) => Vocab.Relics.ContainsKey(key) ? RelicTok(key) : EventTok("ANCIENT|" + key);
 
     static int StableHash(string s) { unchecked { int h = 23; foreach (var c in s) h = h * 31 + c; return h; } }
 
@@ -221,7 +223,7 @@ public sealed class NetRunPolicy(ICombatBot combat, RunModel? model, double temp
     {
         var x = RunFeatures.State(r, RunDecision.Event);
         foreach (var o in options.Take(RunFeatures.Cands))
-            RunFeatures.AddCand(x, RunFeatures.EventTok(ev.Id.Entry + "|" + o.TextKey), o.IsProceed ? 1 : 0, o.WillKillPlayer?.Invoke(r.Player) == true ? 1 : 0,
+            RunFeatures.AddCand(x, o.Relic != null ? RunFeatures.RelicTok(o.Relic.Id.Entry) : RunFeatures.EventTok(ev.Id.Entry + "|" + o.TextKey), o.IsProceed ? 1 : 0, o.WillKillPlayer?.Invoke(r.Player) == true ? 1 : 0,
                 o.Relic != null ? 1 : 0);
         return Decide(r, x);
     }

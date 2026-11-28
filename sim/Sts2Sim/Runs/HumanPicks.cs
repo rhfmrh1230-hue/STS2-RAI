@@ -20,8 +20,9 @@ namespace Sts2Sim.Runs;
 /// </summary>
 public static class HumanPicks
 {
-    public static (int samples, int runs) Write(IEnumerable<string> files, string outPath, List<string> skipped)
+    public static (int samples, int runs) Write(IEnumerable<string> files, string outPath, List<string> skipped, string kindsCsv = "card")
     {
+        var kinds = kindsCsv.Split(',').ToHashSet();
         using var w = new StreamWriter(new GZipStream(File.Create(outPath), CompressionLevel.Fastest), new UTF8Encoding(false));
         int n = 0, runs = 0;
         foreach (var f in files)
@@ -37,11 +38,33 @@ public static class HumanPicks
             var bosses = h.MapPointHistory.Select(act => act.SelectMany(e => e.Rooms).Where(r => r.RoomType == RoomType.Boss && r.ModelId != null)
                 .Select(r => r.ModelId!.Entry).ToList()).ToList();
             int before = n;
+            // map choices need the regenerated map (same seed); runs whose path does not reconstruct just skip them
+            var path = kinds.Contains("map") ? SeedReplay.FindPath(h) : null;
+            void Emit(RunFeatures.Sample x, int a, int floor, string kind)
+            {
+                using var ms = new MemoryStream();
+                using (var jw = new Utf8JsonWriter(ms))
+                {
+                    jw.WriteStartObject();
+                    jw.WriteString("run", "H" + name);
+                    jw.WriteNumber("ret", ret);
+                    jw.WriteNumber("won", h.Win ? 1 : 0);
+                    jw.WriteNumber("final", final);
+                    jw.WriteNumber("asc", h.Ascension);
+                    jw.WriteString("kind", kind);
+                    jw.WriteNumber("a", a);
+                    jw.WriteNumber("lp", 0);
+                    jw.WriteNumber("floor", floor);
+                    RunFeatures.WriteJson(jw, x);
+                    jw.WriteEndObject();
+                }
+                w.WriteLine(Encoding.UTF8.GetString(ms.ToArray()));
+                n++;
+            }
             for (int i = 0; i < floors.Count; i++)
             {
                 var (entry, act, actFloor) = floors[i];
-                if (entry.PlayerStats.Count == 0 || entry.PlayerStats[0].CardChoices.Count == 0) continue;
-                if (!entry.Rooms.Any(r => r.RoomType is RoomType.Monster or RoomType.Elite or RoomType.Boss)) continue; // combat rewards only
+                if (entry.PlayerStats.Count == 0) continue;
                 var st = entry.PlayerStats[0];
                 int floor = i + 1;
                 Loadout lo;
@@ -52,9 +75,35 @@ public static class HumanPicks
                     lo = RunHistoryScenarios.LoadoutEntering(p, floor, later, st, prev);
                 }
                 catch (Exception e) { skipped.Add($"{name}@{floor}: {e.GetType().Name}"); continue; }
+                var bossCtx = act < bosses.Count ? bosses[act] : [];
+                // map: which of the reachable rooms the human walked into (state = entering this floor)
+                if (path?.Choices.TryGetValue(floor, out var mc) == true && mc.options.Count > 1)
+                {
+                    var x = State(h, p.Character.Entry, lo, st, act, actFloor, floor, bossCtx, RunDecision.Map, lo.CurrentHp);
+                    foreach (var o in mc.options.Take(RunFeatures.Cands)) RunFeatures.AddCand(x, RunFeatures.RoomTok(o.PointType), RunFeatures.PathStats(o));
+                    if (mc.chosen < x.NCands) Emit(x, mc.chosen, floor, "map");
+                }
+                // rest site: heal / smith (+ the relic-granted option the human used)
+                if (kinds.Contains("rest") && st.RestSiteChoices.Count > 0)
+                {
+                    var opts = new List<string> { "HEAL", "SMITH" };
+                    foreach (var c in st.RestSiteChoices) if (!opts.Contains(c)) opts.Add(c);
+                    var x = State(h, p.Character.Entry, lo, st, act, actFloor, floor, bossCtx, RunDecision.Rest, lo.CurrentHp);
+                    foreach (var o in opts) RunFeatures.AddCand(x, RunFeatures.RestTok(o));
+                    Emit(x, opts.IndexOf(st.RestSiteChoices[0]), floor, "rest");
+                }
+                // ancients (Neow and act-start ancients): offered relics, the one taken
+                if (kinds.Contains("ancient") && st.AncientChoices.Count > 1 && st.AncientChoices.Any(c => c.WasChosen))
+                {
+                    var x = State(h, p.Character.Entry, lo, st, act, actFloor, floor, bossCtx, RunDecision.Event, lo.CurrentHp);
+                    foreach (var c in st.AncientChoices.Take(RunFeatures.Cands)) RunFeatures.AddCand(x, RunFeatures.AncientTok(c.TextKey), 0, 0, 1);
+                    Emit(x, st.AncientChoices.FindIndex(c => c.WasChosen), floor, "ancient");
+                }
+                if (!kinds.Contains("card") || st.CardChoices.Count == 0) continue;
+                if (!entry.Rooms.Any(r => r.RoomType is RoomType.Monster or RoomType.Elite or RoomType.Boss)) continue; // combat rewards only
                 foreach (var group in Chunks(st.CardChoices))
                 {
-                    var x = State(h, p.Character.Entry, lo, st, act, actFloor, floor, act < bosses.Count ? bosses[act] : []);
+                    var x = State(h, p.Character.Entry, lo, st, act, actFloor, floor, bossCtx);
                     int pick = -1;
                     for (int k = 0; k < group.Count && k < RunFeatures.Cands - 1; k++)
                     {
@@ -65,24 +114,7 @@ public static class HumanPicks
                     }
                     int nCards = x.NCands;
                     RunFeatures.AddCand(x, RunFeatures.SpecialTok(RunFeatures.SkipToken));
-                    int a = pick >= 0 ? pick : nCards;
-                    using var ms = new MemoryStream();
-                    using (var jw = new Utf8JsonWriter(ms))
-                    {
-                        jw.WriteStartObject();
-                        jw.WriteString("run", "H" + name);
-                        jw.WriteNumber("ret", ret);
-                        jw.WriteNumber("won", h.Win ? 1 : 0);
-                        jw.WriteNumber("final", final);
-                        jw.WriteNumber("asc", h.Ascension);
-                        jw.WriteNumber("a", a);
-                        jw.WriteNumber("lp", 0);
-                        jw.WriteNumber("floor", floor);
-                        RunFeatures.WriteJson(jw, x);
-                        jw.WriteEndObject();
-                    }
-                    w.WriteLine(Encoding.UTF8.GetString(ms.ToArray()));
-                    n++;
+                    Emit(x, pick >= 0 ? pick : nCards, floor, "card");
                 }
             }
             if (n > before) runs++;
@@ -98,11 +130,12 @@ public static class HumanPicks
         for (int i = 0; i < n; i += size) yield return all.GetRange(i, size);
     }
 
-    static RunFeatures.Sample State(RunHistory h, string character, Loadout lo, PlayerMapPointHistoryEntry st, int act, int actFloor, int floor, List<string> bosses)
+    static RunFeatures.Sample State(RunHistory h, string character, Loadout lo, PlayerMapPointHistoryEntry st, int act, int actFloor, int floor, List<string> bosses,
+        RunDecision kind = RunDecision.CardReward, int? hpOverride = null)
     {
         var x = new RunFeatures.Sample();
         var cards = lo.Deck.Select(c => (c, m: c.Id is { } id ? ModelDb.GetByIdOrNull<CardModel>(id) : null)).ToList();
-        int hp = st.CurrentHp, maxHp = Math.Max(1, st.MaxHp);
+        int hp = hpOverride ?? st.CurrentHp, maxHp = Math.Max(1, hpOverride != null ? lo.MaxHp : st.MaxHp);
         double[] g =
         [
             hp / 100.0, maxHp / 100.0, hp / (double)maxHp, st.CurrentGold / 300.0,
@@ -113,7 +146,7 @@ public static class HumanPicks
             cards.Count(k => k.m?.Type == CardType.Power) / 10.0,
         ];
         for (int i = 0; i < g.Length; i++) x.G[i] = (float)Math.Clamp(g[i], -10, 10);
-        x.G[18 + (int)RunDecision.CardReward] = 1;
+        x.G[18 + (int)kind] = 1;
         x.Ch[0] = Vocab.Characters.GetValueOrDefault(character);
         int d = 0;
         foreach (var grp in cards.GroupBy(k => k.c.Id?.Entry ?? ""))

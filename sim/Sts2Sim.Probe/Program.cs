@@ -153,7 +153,9 @@ static class Modes
         // first so no core idles at the tail). Otherwise static sharding by index.
         string? queue = Environment.GetEnvironmentVariable("PROBE_QUEUE");
         var mine = queue != null
-            ? fights.Select((f, i) => (f, i)).OrderByDescending(x => x.f.Act * 10 + (x.f.RoomType == "Boss" ? 5 : x.f.RoomType == "Elite" ? 3 : 0) + x.f.Scenario.Loadout.Deck.Count / 10.0)
+            ? (Environment.GetEnvironmentVariable("PROBE_ORDER") == "random"
+                ? fights.Select((f, i) => (f, i)).OrderBy(x => StableHash(x.f.Scenario.Name + "#order"))   // same shuffled order in every process
+                : fights.Select((f, i) => (f, i)).OrderByDescending(x => x.f.Act * 10 + (x.f.RoomType == "Boss" ? 5 : x.f.RoomType == "Elite" ? 3 : 0) + x.f.Scenario.Loadout.Deck.Count / 10.0))
                 .Where(x => TryClaim(queue, x.i)).Select(x => x.f).Take(limit)
             : fights.Where((_, i) => i % shard[1] == shard[0]).Take(limit).ToList();
         Console.Error.WriteLine($"[bots] {fights.Count} fights (build {build}), {(queue != null ? "queue " + queue : $"shard {shard[0]}/{shard[1]}")}");
@@ -297,7 +299,8 @@ static class Modes
         var skipped = new List<string>();
         string outPath = Environment.GetEnvironmentVariable("HP_OUT") ?? "human_picks.jsonl.gz";
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
-        var (n, runs) = Sts2Sim.Runs.HumanPicks.Write(RunHistoryScenarios.FindHistoryFiles(Environment.GetEnvironmentVariable("PROBE_HISTORY")), outPath, skipped);
+        var (n, runs) = Sts2Sim.Runs.HumanPicks.Write(RunHistoryScenarios.FindHistoryFiles(Environment.GetEnvironmentVariable("PROBE_HISTORY")), outPath, skipped,
+            Environment.GetEnvironmentVariable("HP_KINDS") ?? "card");
         Console.WriteLine($"[humanpicks] {n} card rewards from {runs} runs -> {outPath} ({skipped.Count} skipped)");
         foreach (var g in skipped.GroupBy(s => s[(s.IndexOf(": ") + 2)..]).OrderByDescending(g => g.Count()).Take(5)) Console.WriteLine($"  skip x{g.Count()}: {g.Key}");
         return 0;
@@ -434,6 +437,7 @@ static class Modes
         "oracle10v" => new OracleBot(frontier: 10, linesPerNode: 6, value: ValueFn()),
         "oracle10fv" => new OracleBot(frontier: 10, linesPerNode: 6, threatTurns: 3, value: ValueFn(), threatWeight: 0.3),
         "oracle10fnv" => new OracleBot(frontier: 10, linesPerNode: 6, threatTurns: 3, threatWeight: 0.3, policy: NetModel(), netLines: 4, value: ValueFn()),
+        "oracle6fnv" => new OracleBot(frontier: 6, linesPerNode: 5, threatTurns: 3, threatWeight: 0.3, policy: NetModel(), netLines: 3, value: ValueFn()),
         "oracle10fn" => new OracleBot(frontier: 10, linesPerNode: 6, threatTurns: 3, policy: NetModel(), netLines: 4),
         "oraclen" => new OracleBot(policy: NetModel(), netLines: 4),
         "oracle10n" => new OracleBot(frontier: 10, linesPerNode: 6, policy: NetModel(), netLines: 6),
@@ -535,6 +539,7 @@ static class Modes
             Console.WriteLine("   played: " + string.Join(" | ", acts));
         }
         Console.WriteLine($"[trace] {(s.Won ? "WON" : "LOST")} hp {s.Player.Creature.CurrentHp}: {s.Describe()}");
+        if (Environment.GetEnvironmentVariable("TRACE_PROFILE") == "1") Console.WriteLine(SimProfile.Report());
         return 0;
     }
 
@@ -721,7 +726,7 @@ static class Modes
                     "vbeam" => new BeamBot().WithValue(ValueFn()),
                     "vbeamwide" => new BeamBot(width: 8, verify: 8, maxNodes: 900).WithValue(ValueFn(), 3),
                     "netsearch" => new Sts2Sim.Learning.SearchBot(model, gi),
-                    _ => throw new ArgumentException(combatName),
+                    _ => MakeBot(combatName), // oracle variants etc.
                 };
             if (teacherRec != null) combatBot = new Sts2Sim.Learning.RecordingTeacherBot(combatBot, teacherRec, $"run{iter}_{gi}");
             Sts2Sim.Runs.IRunPolicy policy = policyName == "net"
@@ -809,7 +814,8 @@ static class Modes
                 "adaptive" => new RoomAdaptiveBot(new BeamBot(rolloutSeeds: 4, rolloutTurns: 2), new BeamBot(width: 8, rolloutSeeds: 8, rolloutTurns: 3)),
                 "vbeam" => new BeamBot().WithValue(ValueFn()),
                 "beam" => new BeamBot(),
-                _ => new Sts2Sim.Learning.NetBot(model),
+                "net" => new Sts2Sim.Learning.NetBot(model),
+                _ => MakeBot(combatName),
             };
             ICombatBot combat = teach != null && combatName != "net" ? new Sts2Sim.Learning.RecordingTeacherBot(inner, teach, $"exp{iter}_{gi}") : inner;
             var policy = new Sts2Sim.Runs.NetRunPolicy(combat, runModel, temp, iter * 7919 + gi);

@@ -23,6 +23,8 @@ public static class SeedReplay
 
     public sealed record PathResult(Dictionary<int, FloorCoord> Floors, int Paths, string? Error)
     {
+        /// <summary>Per floor: the rooms reachable from the previous floor (map order) and which one the human entered.</summary>
+        public Dictionary<int, (List<MapPoint> options, int chosen)> Choices { get; } = new();
         /// <summary>Value added to the run seed for monsters spawned on this floor (col + row + act index).</summary>
         public long? Offset(int floor) => Floors.TryGetValue(floor, out var c) ? c.Col + c.Row + c.Act : null;
     }
@@ -30,6 +32,8 @@ public static class SeedReplay
     public static PathResult FindPath(RunHistory h)
     {
         var floors = new Dictionary<int, FloorCoord>();
+        var choices = new Dictionary<int, (List<MapPoint> options, int chosen)>();
+        PathResult Result(int paths, string? err) { var r = new PathResult(floors, paths, err); foreach (var kv in choices) r.Choices[kv.Key] = kv.Value; return r; }
         try
         {
             CombatSession.ResetGlobals();
@@ -90,17 +94,24 @@ public static class SeedReplay
                 if (found.Count == 0)
                 {
                     Probe(map.StartingMapPoint, 0);
-                    return new PathResult(floors, 0, $"act {ai + 1}: no map path matches the recorded rooms: matched {deepest}/{want.Count} floors, then {atDeepest} (start {map.StartingMapPoint.PointType}, recorded start {want[0]})");
+                    return Result(0, $"act {ai + 1}: no map path matches the recorded rooms: matched {deepest}/{want.Count} floors, then {atDeepest} (start {map.StartingMapPoint.PointType}, recorded start {want[0]})");
                 }
                 paths *= found.Count;
                 var path = found[0];
                 for (int k = 0; k < path.Count; k++)
+                {
                     floors[floorBase + k + 1] = new FloorCoord(floorBase + k + 1, ai, path[k].coord.col, path[k].coord.row);
+                    if (k > 0)
+                    {
+                        var opts = path[k - 1].Children.OrderBy(c => c.coord.col).ToList();
+                        choices[floorBase + k + 1] = (opts, opts.IndexOf(path[k]));
+                    }
+                }
                 floorBase += want.Count;
             }
-            return new PathResult(floors, paths, null);
+            return Result(paths, null);
         }
-        catch (Exception e) { return new PathResult(floors, 0, $"{e.GetType().Name}: {e.Message.Split('\n')[0]}"); }
+        catch (Exception e) { return Result(0, $"{e.GetType().Name}: {e.Message.Split('\n')[0]}"); }
     }
 
     static readonly HashSet<string> MapCardIds = ["SPOILS_MAP"];
