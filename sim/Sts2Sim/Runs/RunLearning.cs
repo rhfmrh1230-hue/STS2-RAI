@@ -167,6 +167,8 @@ public sealed class NetRunPolicy(ICombatBot combat, RunModel? model, double temp
     readonly SimpleRunPolicy _fallback = new(combat, seed);
     public ICombatBot Combat => combat;
     public readonly List<string> Records = [];
+    /// <summary>Called at every card-reward screen with the offered cards and the run-net input (teacher data dumps).</summary>
+    public Action<RunSession, IReadOnlyList<CardModel>, RunFeatures.Sample>? RewardSink;
     public int Decisions;
 
     int Decide(RunSession r, RunFeatures.Sample x)
@@ -238,6 +240,7 @@ public sealed class NetRunPolicy(ICombatBot combat, RunModel? model, double temp
         foreach (var o in options.Take(RunFeatures.Cands - 1))
             RunFeatures.AddCand(x, RunFeatures.CardTok(o.Card.Id.Entry), o.Card.CurrentUpgradeLevel, (int)o.Card.Rarity / 5f);
         RunFeatures.AddCand(x, RunFeatures.SpecialTok(RunFeatures.SkipToken));
+        RewardSink?.Invoke(r, options.Take(RunFeatures.Cands - 1).Select(o => o.Card).ToList(), x);
         int k = Decide(r, x);
         return k < Math.Min(options.Count, RunFeatures.Cands - 1) ? new CardRewardSelection { card = options[k].Card } : default;
     }

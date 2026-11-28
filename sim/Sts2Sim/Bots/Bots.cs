@@ -13,7 +13,16 @@ public interface ICombatBot
 
 public static class BotRunner
 {
-    public sealed record Result(bool Won, int Hp, int MaxHp, int HpLost, int Turns, int Actions, double Ms, string? Error);
+    public sealed record Result(bool Won, int Hp, int MaxHp, int HpLost, int Turns, int Actions, double Ms, string? Error, double EnemyLeft = 0);
+
+    /// <summary>Fraction of the enemies' total max HP still standing (0 when won).</summary>
+    public static double EnemyLeft(CombatSession s)
+    {
+        var es = s.State?.Enemies;
+        if (es == null || es.Count == 0) return 0;
+        double max = es.Sum(e => Math.Max(1, e.MaxHp));
+        return es.Where(e => e.IsAlive).Sum(e => e.CurrentHp) / max;
+    }
 
     public static async Task<Result> PlayCombat(ICombatBot bot, CombatScenario scenario)
     {
@@ -26,7 +35,7 @@ public static class BotRunner
             startHp = s.Player.Creature.CurrentHp;
             while (!s.IsOver) s = await bot.PlayTurn(s);
             return new Result(s.Won, s.Player.Creature.CurrentHp, s.Player.Creature.MaxHp, startHp - s.Player.Creature.CurrentHp,
-                s.Player.PlayerCombatState?.TurnNumber ?? 0, s.StepCount, sw.Elapsed.TotalMilliseconds, null);
+                s.Player.PlayerCombatState?.TurnNumber ?? 0, s.StepCount, sw.Elapsed.TotalMilliseconds, null, s.Won ? 0 : EnemyLeft(s));
         }
         catch (Exception e)
         {
@@ -266,4 +275,39 @@ public sealed class TieredBot(ICombatBot hallway, ICombatBot elite, ICombatBot b
         MegaCrit.Sts2.Core.Rooms.RoomType.Elite => elite.PlayTurn(s),
         _ => hallway.PlayTurn(s),
     };
+}
+
+/// <summary>
+/// For one encounter (or every fight if null): at the start of the fight, play it to the end with each candidate bot
+/// from the same start (combats are deterministic for a fixed run RNG), then commit to the best outcome by `score`
+/// (e.g. win with the most HP and potions left). Other fights go to the first candidate.
+/// </summary>
+public sealed class BestOfBot(IReadOnlyList<ICombatBot> candidates, Func<CombatSession, double> score, string? encounter = null,
+    Action<string>? log = null) : ICombatBot
+{
+    public string Name => $"bestof{candidates.Count}({string.Join("|", candidates.Select(c => c.Name))})";
+    byte[]? _decidedFor;
+    ICombatBot? _fallback;
+
+    public async Task<CombatSession> PlayTurn(CombatSession s)
+    {
+        if (encounter != null && s.Snapshot.EncounterId != encounter) return await candidates[0].PlayTurn(s);
+        if (ReferenceEquals(_decidedFor, s.Snapshot.BaseRun)) return await (_fallback ?? candidates[0]).PlayTurn(s);
+        _decidedFor = s.Snapshot.BaseRun;
+        var start = s.Snapshot;
+        double bestScore = double.NegativeInfinity;
+        CombatSnapshot? best = null;
+        int bestK = 0;
+        for (int k = 0; k < candidates.Count; k++)
+        {
+            var r = await CombatSession.Restore(start);
+            while (!r.IsOver) r = await candidates[k].PlayTurn(r);
+            double sc = score(r);
+            log?.Invoke($"  bestof {start.EncounterId} candidate {k} {candidates[k].Name}: won {r.Won} hp {r.Player.Creature.CurrentHp} potions {r.Player.Potions.Count()} score {sc:F1}");
+            if (sc > bestScore) { bestScore = sc; best = r.Snapshot; bestK = k; }
+        }
+        _fallback = candidates[bestK];
+        log?.Invoke($"  bestof {start.EncounterId}: commit candidate {bestK} (score {bestScore:F1})");
+        return await CombatSession.Restore(best!); // the whole fight replayed: the session comes back finished
+    }
 }

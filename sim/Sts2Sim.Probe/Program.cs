@@ -25,6 +25,7 @@ return HeadlessLoop.Run(async () =>
         "vocab" => Modes.WriteVocab(),
         "humanpicks" => Modes.HumanPicks(),
         "deckpower" => await Modes.DeckPowerProbe(),
+        "rewardeval" => await Modes.RewardEval(),
         "featurize" => Modes.Featurize(),
         "selfplay" => await Modes.SelfPlayMode(),
         "xit" => await Modes.XitMode(),
@@ -328,6 +329,65 @@ static class Modes
         return 0;
     }
 
+    /// <summary>
+    /// Card-reward teacher data: for each dumped reward screen (run mode REWARD_OUT), the deck power of the deck with each
+    /// offered card added and of the unchanged deck (skip). Env: RE_IN (file), PROBE_SHARD, DP_SHUFFLES. Prints RERESULT lines.
+    /// </summary>
+    public static async Task<int> RewardEval()
+    {
+        var shard = (Environment.GetEnvironmentVariable("PROBE_SHARD") ?? "0/1").Split('/').Select(int.Parse).ToArray();
+        var cards = ModelDb.AllCards.ToDictionary(c => c.Id.Entry, c => c.Id);
+        var relics = ModelDb.All.OfType<RelicModel>().GroupBy(r => r.Id.Entry).ToDictionary(g => g.Key, g => g.First().Id);
+        var files = (Environment.GetEnvironmentVariable("RE_IN") ?? throw new ArgumentException("RE_IN")).Split(',');
+        var lines = files.SelectMany(f => File.ReadLines(f).Select((l, i) => (key: $"{Path.GetFileName(f)}:{i}", l))).Where((_, i) => i % shard[1] == shard[0]).ToList();
+        foreach (var (key, line) in lines)
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(line);
+            var j = doc.RootElement.GetProperty("loadout");
+            MegaCrit.Sts2.Core.Saves.Runs.SerializableCard Card(string id, int up) => new() { Id = cards[id], CurrentUpgradeLevel = up };
+            var deck = j.GetProperty("deck").EnumerateArray().Where(c => cards.ContainsKey(c.GetProperty("id").GetString()!))
+                .Select(c => Card(c.GetProperty("id").GetString()!, c.GetProperty("up").GetInt32())).ToList();
+            var rel = j.GetProperty("relics").EnumerateArray().Select(r => r.GetString()!).Where(relics.ContainsKey)
+                .Select(r => new MegaCrit.Sts2.Core.Saves.Runs.SerializableRelic { Id = relics[r] }).ToList();
+            int maxHp = j.GetProperty("maxHp").GetInt32();
+            string ch = j.GetProperty("character").GetString()!;
+            int asc = j.GetProperty("asc").GetInt32();
+            var opts = doc.RootElement.GetProperty("options").EnumerateArray().Select(o => (id: o.GetProperty("id").GetString()!, up: o.GetProperty("up").GetInt32())).ToList();
+            // fights that decide the run: this act's boss, this act's elites, the next act's elites and bosses
+            List<string> Strs(string name) => j.TryGetProperty(name, out var a) && a.ValueKind == System.Text.Json.JsonValueKind.Array
+                ? a.EnumerateArray().Select(x => x.GetString()!).ToList() : [];
+            string? boss = j.TryGetProperty("boss", out var bp) ? bp.GetString() : null;
+            int hp = j.GetProperty("hp").GetInt32(), act = j.GetProperty("act").GetInt32();
+            var rng = new Random(StableHash(key));
+            var fights = new List<(string enc, int hp, string group)>();
+            int n = EnvInt("RE_FIGHTS", 4);
+            if (boss != null) for (int k = 0; k < n; k++) fights.Add((boss, maxHp * 9 / 10, "boss"));
+            var el = Strs("elites"); if (el.Count > 0) for (int k = 0; k < n; k++) fights.Add((el[rng.Next(el.Count)], hp, "elite"));
+            var nx = Strs("nextElites").Concat(Strs("nextBosses")).ToList(); if (nx.Count > 0) for (int k = 0; k < n; k++) fights.Add((nx[rng.Next(nx.Count)], maxHp * 9 / 10, "next"));
+            var bot = new Sts2Sim.Learning.NetBot(NetModel());
+            var results = new List<object>();
+            try
+            {
+                foreach (var o in opts.Select(o => ((string, int)?)o).Append(null)) // each card, then skip
+                {
+                    var d = o is { } c && cards.ContainsKey(c.Item1) ? deck.Append(Card(c.Item1, c.Item2)).ToList() : deck;
+                    var fr = new List<object>();
+                    for (int k = 0; k < fights.Count; k++)
+                    {
+                        var (enc, fhp, grp) = fights[k];
+                        var sc = new CombatScenario(key, ch, asc, enc, new Loadout(d, rel, [], 3, Math.Max(1, fhp), maxHp), $"RE{StableHash(key)}_{k}");
+                        var res = await BotRunner.PlayCombat(bot, sc);
+                        fr.Add(new { grp, enc, won = res.Won, hp = res.Hp, left = Math.Round(res.EnemyLeft, 3), err = res.Error });
+                    }
+                    results.Add(fr);
+                }
+                Console.WriteLine("RERESULT " + System.Text.Json.JsonSerializer.Serialize(new { key, act, maxHp, results }));
+            }
+            catch (Exception e) { Console.Error.WriteLine($"[re] {key}: {e.GetType().Name} {e.Message.Split('\n')[0]}"); }
+        }
+        return 0;
+    }
+
     public static int WriteVocab()
     {
         var path = Environment.GetEnvironmentVariable("GEN_VOCAB") ?? "vocab.json";
@@ -450,6 +510,8 @@ static class Modes
         double temp = double.Parse(Environment.GetEnvironmentVariable("RUN_T") ?? "1", System.Globalization.CultureInfo.InvariantCulture);
         string? outDir = Environment.GetEnvironmentVariable("SP_OUT");
         StreamWriter? rec = null, combatRec = null, teacherRec = null;
+        using StreamWriter? rewardOut = Environment.GetEnvironmentVariable("REWARD_OUT") is { Length: > 0 } rwo
+            ? new StreamWriter(Path.Combine(Directory.CreateDirectory(rwo).FullName, $"rewards_{iter}_{shard[0]}.jsonl")) : null;
         double combatT = double.Parse(Environment.GetEnvironmentVariable("COMBAT_T") ?? "0", System.Globalization.CultureInfo.InvariantCulture);
         if (outDir != null)
         {
@@ -497,6 +559,26 @@ static class Modes
             rs.SnapshotCombats = Environment.GetEnvironmentVariable("RUN_SNAP") == "1" || combatName != "net";
             rs.NativeCombat = new Sts2Sim.Learning.NetBot(model);
             rs.Verbose = Environment.GetEnvironmentVariable("RUN_VERBOSE") == "1";
+            if (rewardOut != null && netPolicy != null)
+            {
+                string rid = $"RUN{iter}_{gi}";
+                netPolicy.RewardSink = (r, opts, x) =>
+                {
+                    using var ms = new MemoryStream();
+                    using (var w = new System.Text.Json.Utf8JsonWriter(ms))
+                    {
+                        w.WriteStartObject();
+                        w.WritePropertyName("loadout"); System.Text.Json.JsonSerializer.Serialize(w, r.LoadoutObject(rid));
+                        w.WriteStartArray("options");
+                        foreach (var c in opts) { w.WriteStartObject(); w.WriteString("id", c.Id.Entry); w.WriteNumber("up", c.CurrentUpgradeLevel); w.WriteEndObject(); }
+                        w.WriteEndArray();
+                        Sts2Sim.Runs.RunFeatures.WriteJson(w, x);
+                        w.WriteEndObject();
+                    }
+                    rewardOut.WriteLine(System.Text.Encoding.UTF8.GetString(ms.ToArray()));
+                    rewardOut.Flush();
+                };
+            }
             if (Environment.GetEnvironmentVariable("DECK_DUMP") == "1") { string rid = $"RUN{iter}_{gi}"; rs.BossSink = r => Console.WriteLine("BOSSDECK " + r.LoadoutJson(rid)); }
             if (Environment.GetEnvironmentVariable("RUN_GODMODE") == "1") // flow testing only: reach late acts
             {
@@ -663,6 +745,14 @@ static class Modes
                 "bossdeep" => new TieredBot(new BeamBot(rolloutSeeds: 4, rolloutTurns: 2), new BeamBot(width: 8, rolloutSeeds: 8, rolloutTurns: 3),
                     new BeamBot(width: EnvInt("BOSS_W", 12), verify: EnvInt("BOSS_W", 12), maxNodes: EnvInt("BOSS_NODES", 2000),
                         rolloutSeeds: EnvInt("BOSS_R", 16), rolloutTurns: EnvInt("BOSS_T", 4))),
+                // like bossdeep, but BESTOF_ENC (default the act-3 first boss) is played out by several deep configurations that
+                // value HP / potions differently, committing to the win with the most HP + potions left (for the next boss)
+                "bossbest" => new TieredBot(new BeamBot(rolloutSeeds: 4, rolloutTurns: 2), new BeamBot(width: 8, rolloutSeeds: 8, rolloutTurns: 3),
+                    new BestOfBot([.. new (double hp, double potBoss, bool diverse)[] { (1, 0.25, false), (2, 0.25, false), (3, 1.0, false), (2, 0.6, false), (2, 0.6, true), (4, 1.0, true) }
+                        .Select(c => (ICombatBot)new BeamBot(width: EnvInt("BOSS_W", 12), verify: EnvInt("BOSS_W", 12), maxNodes: EnvInt("BOSS_NODES", 2000),
+                            weights: new HeuristicWeights(Hp: c.hp, PotionCostBossFactor: c.potBoss), rolloutSeeds: EnvInt("BOSS_R", 16), rolloutTurns: EnvInt("BOSS_T", 4)) { Diverse = c.diverse })],
+                        r => r.Won ? 1000 + r.Player.Creature.CurrentHp + 12 * r.Player.Potions.Count() : 0,
+                        Environment.GetEnvironmentVariable("BESTOF_ENC") ?? "AEONGLASS_BOSS", m => Console.Error.WriteLine($"[resume] t{gi} {m}"))),
                 "beam" => new BeamBot(),
                 _ => new Sts2Sim.Learning.NetBot(model),
             };

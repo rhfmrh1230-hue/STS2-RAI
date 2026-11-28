@@ -89,12 +89,20 @@ public sealed class RunSession
     public Action<RunSession>? BossSink;
 
     /// <summary>One JSON line describing the current loadout (deck, relics, max HP) for <see cref="Bots.DeckPower"/>.</summary>
-    public string LoadoutJson(string runId) => System.Text.Json.JsonSerializer.Serialize(new
+    public string LoadoutJson(string runId) => System.Text.Json.JsonSerializer.Serialize(LoadoutObject(runId));
+
+    public object LoadoutObject(string runId) => (new
     {
         run = runId, character = Player.Character.Id.Entry, asc = Run.AscensionLevel, floor = Run.TotalFloor, act = Run.CurrentActIndex + 1,
         maxHp = Player.Creature.MaxHp,
         deck = Player.Deck.Cards.Select(c => new { id = c.Id.Entry, up = c.CurrentUpgradeLevel }).ToList(),
         relics = Player.Relics.Select(r => r.Id.Entry).ToList(),
+        hp = Player.Creature.CurrentHp, gold = Player.Gold,
+        // public encounter context: this act's boss(es) and elite pool, the next act's pools
+        boss = Run.Act.BossEncounter?.Id.Entry, boss2 = Run.Act.SecondBossEncounter?.Id.Entry,
+        elites = Run.Act.AllEliteEncounters.Select(e => e.Id.Entry).Distinct().ToList(),
+        nextElites = Run.CurrentActIndex + 1 < Run.Acts.Count ? Run.Acts[Run.CurrentActIndex + 1].AllEliteEncounters.Select(e => e.Id.Entry).Distinct().ToList() : [],
+        nextBosses = Run.CurrentActIndex + 1 < Run.Acts.Count ? Run.Acts[Run.CurrentActIndex + 1].AllBossEncounters.Select(e => e.Id.Entry).Distinct().ToList() : [],
     });
 
     static readonly System.Reflection.MethodInfo InitSavedRun =
