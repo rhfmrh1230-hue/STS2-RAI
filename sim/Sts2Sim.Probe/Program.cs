@@ -26,6 +26,8 @@ return HeadlessLoop.Run(async () =>
         "humanpicks" => Modes.HumanPicks(),
         "deckpower" => await Modes.DeckPowerProbe(),
         "rewardeval" => await Modes.RewardEval(),
+        "gauntlet" => await Modes.Gauntlet(),
+        "trace" => await Modes.Trace(),
         "featurize" => Modes.Featurize(),
         "selfplay" => await Modes.SelfPlayMode(),
         "xit" => await Modes.XitMode(),
@@ -164,7 +166,7 @@ static class Modes
                     "vbeamwide" => new BeamBot(width: 8, verify: 8, maxNodes: 900).WithValue(ValueFn(), 3),
                     "net" => new Sts2Sim.Learning.NetBot(NetModel()),
                     "netsearch" => new Sts2Sim.Learning.SearchBot(NetModel(), f.Scenario.Name.GetHashCode()),
-                    _ => throw new ArgumentException(bn),
+                    _ => MakeBot(bn),
                 };
                 var r = await BotRunner.PlayCombat(bot, f.Scenario);
                 Console.WriteLine("RESULT " + System.Text.Json.JsonSerializer.Serialize(new
@@ -385,6 +387,96 @@ static class Modes
             }
             catch (Exception e) { Console.Error.WriteLine($"[re] {key}: {e.GetType().Name} {e.Message.Split('\n')[0]}"); }
         }
+        return 0;
+    }
+
+    static ICombatBot MakeBot(string name) => name switch
+    {
+        "rollout" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2),
+        "rolldj" => new BeamBot(weights: new HeuristicWeights(JunkCard: 3), rolloutSeeds: 4, rolloutTurns: 2) { Diverse = true },
+        "rolldjt" => new BeamBot(weights: new HeuristicWeights(JunkCard: 3, Threat: 0.5), rolloutSeeds: 4, rolloutTurns: 2) { Diverse = true },
+        "rolldjt1" => new BeamBot(weights: new HeuristicWeights(JunkCard: 3, Threat: 1.0), rolloutSeeds: 4, rolloutTurns: 2) { Diverse = true },
+        "rolldj8" => new BeamBot(width: 8, weights: new HeuristicWeights(JunkCard: 3), rolloutSeeds: 8, rolloutTurns: 2) { Diverse = true },
+        "vbeam" => new BeamBot().WithValue(ValueFn()),
+        "beam" => new BeamBot(),
+        "net" => new Sts2Sim.Learning.NetBot(NetModel()),
+        _ => throw new ArgumentException(name),
+    };
+
+    /// <summary>
+    /// Human-trajectory gauntlet: follow each of the user's runs fight by fight with the human's deck/relics/potions at
+    /// that point, but carry the BOT's HP forward (bot enters each fight with the human's entering HP minus the bot's
+    /// accumulated deficit; out-of-combat healing/damage follows the human run). Stops when the bot dies.
+    /// Env: BOTS (one name), PROBE_SHARD (by run), PROBE_BUILD (default all), TEACH_OUT (record decisions).
+    /// Prints GFIGHT per fight and GAUNTLET per run.
+    /// </summary>
+    public static async Task<int> Gauntlet()
+    {
+        var all = RunHistoryScenarios.AllFights(RunHistoryScenarios.FindHistoryFiles(Environment.GetEnvironmentVariable("PROBE_HISTORY")), out _);
+        string build = Environment.GetEnvironmentVariable("PROBE_BUILD") ?? "all";
+        var shard = (Environment.GetEnvironmentVariable("PROBE_SHARD") ?? "0/1").Split('/').Select(int.Parse).ToArray();
+        string botName = Environment.GetEnvironmentVariable("BOTS") ?? "rollout";
+        var runs = all.Where(f => build == "all" || f.Build == build).GroupBy(f => f.Scenario.Name.Split('@')[0]).OrderBy(g => g.Key)
+            .Where((_, i) => i % shard[1] == shard[0]).ToList();
+        string? teachDir = Environment.GetEnvironmentVariable("TEACH_OUT");
+        using StreamWriter? teach = teachDir == null ? null : new StreamWriter(new System.IO.Compression.GZipStream(
+            File.Create(Path.Combine(Directory.CreateDirectory(teachDir).FullName, $"gauntlet_{botName}_{shard[0]}.jsonl.gz")), System.IO.Compression.CompressionLevel.Fastest));
+        foreach (var run in runs)
+        {
+            var fights = run.OrderBy(f => f.Floor).ToList();
+            bool humanWon = !fights.Any(f => f.HumanDied);
+            double gap = 0; // human HP after the previous fight minus bot HP after it
+            int survived = 0, botDiedFloor = -1;
+            double botLoss = 0, humanLoss = 0;
+            var sw = Stopwatch.StartNew();
+            foreach (var f in fights)
+            {
+                var lo = f.Scenario.Loadout;
+                int enter = (int)Math.Min(lo.MaxHp, Math.Round(lo.CurrentHp - gap));
+                if (enter <= 0) { botDiedFloor = f.Floor; break; }
+                var sc = f.Scenario with { Loadout = lo with { CurrentHp = enter } };
+                ICombatBot bot = MakeBot(botName);
+                if (teach != null) bot = new Sts2Sim.Learning.RecordingTeacherBot(bot, teach, $"g_{f.Scenario.Name}");
+                var r = await BotRunner.PlayCombat(bot, sc);
+                int humanAfter = lo.CurrentHp - f.HumanDamageTaken;
+                int lost = r.Won ? enter - r.Hp : enter;
+                Console.WriteLine("GFIGHT " + System.Text.Json.JsonSerializer.Serialize(new { run = run.Key, f.Floor, f.Act, room = f.RoomType, enc = f.Scenario.Encounter,
+                    enter, humanEnter = lo.CurrentHp, maxHp = lo.MaxHp, won = r.Won, botLost = lost, humanLost = f.HumanDamageTaken, humanDied = f.HumanDied, r.Turns, ms = Math.Round(r.Ms), r.Error }));
+                if (!r.Won) { botDiedFloor = f.Floor; break; }
+                survived++; botLoss += lost; humanLoss += f.HumanDamageTaken;
+                gap = humanAfter - r.Hp;
+            }
+            Console.WriteLine("GAUNTLET " + System.Text.Json.JsonSerializer.Serialize(new { run = run.Key, character = fights[0].Scenario.Character, asc = fights[0].Scenario.Ascension,
+                humanWon, fights = fights.Count, survived, cleared = botDiedFloor < 0, botDiedFloor, humanLastFloor = fights[^1].Floor,
+                botLoss, humanLoss, minutes = Math.Round(sw.Elapsed.TotalMinutes, 1), bot = botName }));
+        }
+        return 0;
+    }
+
+    /// <summary>Play one history fight with a bot and print every turn's actions and the resulting state.
+    /// Env: PROBE_SCENARIO (exact name prefix), BOTS, TRACE_HP (override entering HP).</summary>
+    public static async Task<int> Trace()
+    {
+        var all = RunHistoryScenarios.AllFights(RunHistoryScenarios.FindHistoryFiles(Environment.GetEnvironmentVariable("PROBE_HISTORY")), out _);
+        var f = all.First(x => x.Scenario.Name.StartsWith(Environment.GetEnvironmentVariable("PROBE_SCENARIO") ?? throw new ArgumentException("PROBE_SCENARIO")));
+        var sc = f.Scenario;
+        if (Environment.GetEnvironmentVariable("TRACE_HP") is { Length: > 0 } th) sc = sc with { Loadout = sc.Loadout with { CurrentHp = int.Parse(th) } };
+        Console.WriteLine($"[trace] {sc.Name} hp {sc.Loadout.CurrentHp}/{sc.Loadout.MaxHp} human lost {f.HumanDamageTaken}");
+        Console.WriteLine("  deck: " + string.Join(",", sc.Loadout.Deck.Select(c => c.Id!.Entry + (c.CurrentUpgradeLevel > 0 ? "+" : ""))));
+        Console.WriteLine("  relics: " + string.Join(",", sc.Loadout.Relics.Select(r => r.Id!.Entry)) + "  potions: " + string.Join(",", sc.Loadout.Potions.Select(p => p.Id!.Entry)));
+        var bot = MakeBot(Environment.GetEnvironmentVariable("BOTS") ?? "rolldj");
+        var s = await sc.Start();
+        int done = s.Snapshot.Actions.Count;
+        for (int t = 0; t < 60 && !s.IsOver; t++)
+        {
+            string intents = string.Join(" ", s.State!.Enemies.Where(e => e.IsAlive && e.Monster != null).Select(e =>
+                $"{e.Monster!.Id.Entry}:{e.Monster.NextMove.Id}[{string.Join(",", e.Monster.NextMove.Intents.Select(i => i is MegaCrit.Sts2.Core.MonsterMoves.Intents.AttackIntent a ? $"atk{a.GetTotalDamage([s.Player.Creature], e)}" : i.GetType().Name.Replace("Intent", "")))}]"));
+            Console.WriteLine($"T{t + 1} start: {s.Describe()}\n   intents: {intents}  incoming={Heuristic.IncomingDamage(s)}");
+            s = await bot.PlayTurn(s);
+            var acts = s.Snapshot.Actions.Skip(done).ToList(); done = s.Snapshot.Actions.Count;
+            Console.WriteLine("   played: " + string.Join(" | ", acts));
+        }
+        Console.WriteLine($"[trace] {(s.Won ? "WON" : "LOST")} hp {s.Player.Creature.CurrentHp}: {s.Describe()}");
         return 0;
     }
 

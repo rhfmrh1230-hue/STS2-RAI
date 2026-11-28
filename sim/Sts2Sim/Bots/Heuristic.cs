@@ -19,6 +19,7 @@ public sealed record HeuristicWeights(
     double PotionCostBossFactor = 0.25,
     double Star = 1.0,
     double JunkCard = 0.0,
+    double Threat = 0.0,
     double Win = 1000.0,
     double Death = 1000.0);
 
@@ -91,6 +92,10 @@ public static class Heuristic
                 int doom = e.Powers.Where(p => p.Id.Entry == "DOOM_POWER").Sum(p => p.Amount);
                 if (doom >= e.CurrentHp) { v -= 2; continue; }
                 v -= (e.CurrentHp - doom) * w.EnemyHp + e.Block * w.EnemyBlock + w.EnemyAlive;
+                // a living attacker keeps hitting: weigh it by its displayed attack (rewards focus-firing the dangerous one)
+                if (w.Threat != 0 && e.Monster != null)
+                    foreach (var intent in e.Monster.NextMove.Intents)
+                        if (intent is AttackIntent atk) v -= w.Threat * atk.GetTotalDamage([s.Player.Creature], e);
                 v += PowerTerm(e, buff: -w.EnemyBuff, debuff: w.EnemyDebuff);
                 // Sandpit (The Insatiable): counts down each enemy turn; at 0 the player is eaten
                 foreach (var sp in e.Powers.Where(p => p.Id.Entry == "SANDPIT_POWER"))

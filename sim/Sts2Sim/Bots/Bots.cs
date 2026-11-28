@@ -87,7 +87,7 @@ public sealed class BeamBot(int width = 6, int maxDepth = 14, int verify = 5, in
     readonly Random _rng = new(12345);
     /// <summary>Policy for rollout turns (e.g. the combat net); default = power-weighted random play.</summary>
     public ICombatBot? RolloutBot { get; init; }
-    public string Name => value != null ? $"vbeam{width}v{verify}s{valueSeeds}" : verify <= 0 ? $"greedy{width}" : rolloutSeeds > 0 ? $"beam{width}v{verify}r{rolloutSeeds}x{rolloutTurns}{(RolloutBot != null ? "n" : "")}{(Diverse ? "d" : "")}{(_w.JunkCard != 0 ? "j" : "")}" : $"beam{width}v{verify}";
+    public string Name => value != null ? $"vbeam{width}v{verify}s{valueSeeds}" : verify <= 0 ? $"greedy{width}" : rolloutSeeds > 0 ? $"beam{width}v{verify}r{rolloutSeeds}x{rolloutTurns}{(RolloutBot != null ? "n" : "")}{(Diverse ? "d" : "")}{(_w.JunkCard != 0 ? "j" : "")}{(_w.Threat != 0 ? $"t{_w.Threat}" : "")}" : $"beam{width}v{verify}";
     public long NodesExpanded { get; private set; }
 
     sealed record Line(CombatSnapshot Snap, double Quick, bool CanStop, bool Terminal, (int, int, int, int) Sig = default);
