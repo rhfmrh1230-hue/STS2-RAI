@@ -453,6 +453,8 @@ static class Modes
         string? teachDir = Environment.GetEnvironmentVariable("TEACH_OUT"), ckptDir = Environment.GetEnvironmentVariable("CKPT_OUT");
         using StreamWriter? teach = teachDir == null ? null : new StreamWriter(new System.IO.Compression.GZipStream(
             File.Create(Path.Combine(Directory.CreateDirectory(teachDir).FullName, $"explore_{iter}_{shard[0]}.jsonl.gz")), System.IO.Compression.CompressionLevel.Fastest));
+        using StreamWriter? runOut = Environment.GetEnvironmentVariable("SP_OUT") is { Length: > 0 } spo ? new StreamWriter(new System.IO.Compression.GZipStream(
+            File.Create(Path.Combine(Directory.CreateDirectory(spo).FullName, $"winpath_{iter}_{shard[0]}.jsonl.gz")), System.IO.Compression.CompressionLevel.Fastest)) : null;
         for (int i = 0; i < n; i++)
         {
             int gi = i * shard[1] + shard[0];
@@ -466,7 +468,8 @@ static class Modes
             };
             ICombatBot combat = teach != null && combatName != "net" ? new Sts2Sim.Learning.RecordingTeacherBot(inner, teach, $"exp{iter}_{gi}") : inner;
             var policy = new Sts2Sim.Runs.NetRunPolicy(combat, runModel, temp, iter * 7919 + gi);
-            var ckpts = new List<(int floor, byte[] bytes)>();
+            var ckpts = new List<(int floor, byte[] bytes, int recs)>();
+            var path = new List<string>(); // run decisions along the surviving branch (self-imitation data)
             var tries = new Dictionary<int, int>();
             var rng = new Random(iter * 104729 + gi);
             var sw = Stopwatch.StartNew();
@@ -479,9 +482,10 @@ static class Modes
             while (true)
             {
                 attempts++;
-                rs.CheckpointSink = (r, b) => ckpts.Add((r.Run.TotalFloor, b));
+                rs.CheckpointSink = (r, b) => ckpts.Add((r.Run.TotalFloor, b, path.Count + policy.Records.Count));
                 var res = await rs.Play();
                 rs.Dispose();
+                path.AddRange(policy.Records);
                 policy.Records.Clear();
                 best = Math.Max(best, res.Floor);
                 Console.Error.WriteLine($"[explore] {ch} #{gi} attempt {attempts}: floor {res.Floor} act {res.Act} won {res.Won} err {res.Error} ({sw.Elapsed.TotalMinutes:F1} min)");
@@ -494,7 +498,8 @@ static class Modes
                 int back = 1 + t;
                 int idx = Math.Max(0, ckpts.Count - back);
                 ckpts.RemoveRange(idx + 1, ckpts.Count - idx - 1);
-                var (_, bytes) = ckpts[idx];
+                var (_, bytes, recs) = ckpts[idx];
+                path.RemoveRange(recs, path.Count - recs);
                 ckpts.RemoveAt(idx); // it will be re-added when the resumed run reaches the map again
                 rs = await Sts2Sim.Runs.RunSession.FromCheckpoint(bytes, policy, (ulong)rng.NextInt64());
                 rs.SnapshotCombats = combatName != "net";
@@ -503,7 +508,13 @@ static class Modes
             if (won && ckptDir != null)
             {
                 var dir = Directory.CreateDirectory(Path.Combine(ckptDir, $"{ch}_A{asc}_{iter}_{gi}")).FullName;
-                foreach (var (floor, bytes) in ckpts) File.WriteAllBytes(Path.Combine(dir, $"floor_{floor:D2}.bin"), bytes);
+                foreach (var (floor, bytes, _) in ckpts) File.WriteAllBytes(Path.Combine(dir, $"floor_{floor:D2}.bin"), bytes);
+            }
+            if (won && runOut != null)
+            {
+                foreach (var rec in path)
+                    runOut.WriteLine($"{{\"run\":\"exp{iter}_{gi}\",\"ret\":2,\"won\":1,\"final\":{best}," + rec[1..]);
+                runOut.Flush();
             }
             Console.WriteLine("EXPLORERESULT " + System.Text.Json.JsonSerializer.Serialize(new { run = gi, character = ch, asc, won, attempts, bestFloor = best, minutes = Math.Round(sw.Elapsed.TotalMinutes, 1), error = lastErr }));
         }

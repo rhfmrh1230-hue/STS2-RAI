@@ -30,7 +30,8 @@ def token_count(vocab):
     potion_base = relic_base + len(vocab["relics"]) + 1
     room_base = potion_base + len(vocab["potions"]) + 1
     event_base = room_base + 16 + 32 + 16
-    return event_base + 2048 + 1
+    encounter_base = event_base + 2048 + 1
+    return encounter_base + len(vocab.get("encounters", {})) + 1
 
 
 def mlp(i, h, o, n=2, drop=0.1):
@@ -63,6 +64,17 @@ class RunNet(nn.Module):
         logits = self.score(torch.cat([s.unsqueeze(1).expand(-1, c.shape[1], -1), c], -1)).squeeze(-1)
         logits = logits.masked_fill(cand_mask <= 0, -1e9)
         return logits, self.value(s).squeeze(-1)
+
+
+def load_grown(net, state_dict):
+    """Load a checkpoint whose token table may be smaller (new token kinds appended): copy the old rows."""
+    own = net.state_dict()
+    for k, v in state_dict.items():
+        if k in own and own[k].shape == v.shape:
+            own[k] = v
+        elif k in own and own[k].dim() == v.dim() and own[k].shape[0] > v.shape[0] and own[k].shape[1:] == v.shape[1:]:
+            own[k][: v.shape[0]] = v
+    net.load_state_dict(own)
 
 
 def load(paths):
@@ -99,7 +111,7 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     net = RunNet(vocab).to(device)
     if args.init:
-        net.load_state_dict(torch.load(args.init, map_location=device))
+        load_grown(net, torch.load(args.init, map_location=device))
 
     if args.cmd == "init":
         torch.save(net.state_dict(), args.out)

@@ -15,6 +15,7 @@ public static class Vocab
     public static readonly Dictionary<string, int> Relics = Build<RelicModel>();
     public static readonly Dictionary<string, int> Potions = Build<PotionModel>();
     public static readonly Dictionary<string, int> Characters = Build<CharacterModel>();
+    public static readonly Dictionary<string, int> Encounters = Build<EncounterModel>();
 
     static Dictionary<string, int> Build<T>() where T : AbstractModel =>
         ModelDb.All.OfType<T>().Select(m => m.Id.Entry).Distinct().OrderBy(e => e, StringComparer.Ordinal)
@@ -28,7 +29,7 @@ public static class Vocab
         var o = new Dictionary<string, object>
         {
             ["cards"] = Cards, ["powers"] = Powers, ["monsters"] = Monsters, ["relics"] = Relics,
-            ["potions"] = Potions, ["characters"] = Characters,
+            ["potions"] = Potions, ["characters"] = Characters, ["encounters"] = Encounters,
             ["intent_types"] = Enum.GetNames<IntentType>(), ["max_hand"] = Encoder.MaxHand, ["max_units"] = Encoder.MaxUnits,
         };
         File.WriteAllText(path, JsonSerializer.Serialize(o, new JsonSerializerOptions { WriteIndented = true }));

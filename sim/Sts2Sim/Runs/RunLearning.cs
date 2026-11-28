@@ -29,7 +29,11 @@ public static class RunFeatures
     static readonly int CardBase = 0, RelicBase = Vocab.Cards.Count + 1, PotionBase = RelicBase + Vocab.Relics.Count + 1,
         RoomBase = PotionBase + Vocab.Potions.Count + 1, RestBase = RoomBase + 16, SpecialBase = RestBase + 32, EventBase = SpecialBase + 16;
     public const int EventBuckets = 2048;
-    public static int TokenCount => EventBase + EventBuckets + 1;
+    static readonly int EncounterBase = EventBase + EventBuckets + 1;
+    public static int TokenCount => EncounterBase + Vocab.Encounters.Count + 1;
+    public static int EncounterTok(string id) => EncounterBase + Vocab.Encounters.GetValueOrDefault(id);
+    /// <summary>The last two "relic" bag slots carry public context tokens: this act's boss(es), revealed at act start.</summary>
+    public const int ContextSlots = 2;
     public const int SkipToken = 1, LeaveToken = 2, ProceedToken = 3;
 
     public static int CardTok(string id) => CardBase + Vocab.Card(id);
@@ -83,7 +87,10 @@ public static class RunFeatures
             d++;
         }
         int ri = 0;
-        foreach (var rel in p.Relics) { if (ri >= RelicN) break; x.Relics[ri++] = RelicTok(rel.Id.Entry); }
+        foreach (var rel in p.Relics) { if (ri >= RelicN - ContextSlots) break; x.Relics[ri++] = RelicTok(rel.Id.Entry); }
+        var act = r.Run.Act;
+        if (act?.BossEncounter is { } boss) x.Relics[RelicN - 2] = EncounterTok(boss.Id.Entry);
+        if (act?.SecondBossEncounter is { } boss2) x.Relics[RelicN - 1] = EncounterTok(boss2.Id.Entry);
         int pi = 0;
         foreach (var pot in p.PotionSlots) { if (pi >= PotionN) break; x.Potions[pi++] = pot == null ? 0 : PotionTok(pot.Id.Entry); }
         return x;
