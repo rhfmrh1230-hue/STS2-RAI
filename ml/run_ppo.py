@@ -7,6 +7,8 @@ usage:
   python ml/run_ppo.py init  --vocab VOCAB --out MODEL_PT
   python ml/run_ppo.py update --data DIR --vocab VOCAB --init MODEL_PT --out MODEL_PT
   python ml/run_ppo.py export --vocab VOCAB --init MODEL_PT --out MODEL_ONNX
+  python ml/run_ppo.py sil --sil WINPATH_DIR [--data DIR] --vocab VOCAB --init MODEL_PT --out MODEL_PT
+      self-imitation: cross-entropy on the decisions of won (Go-Explore) branches, plus a PPO step on --data if given
 """
 import argparse
 import glob
@@ -106,6 +108,7 @@ def main():
     ap.add_argument("--lr", type=float, default=3e-4); ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--ent", type=float, default=0.01); ap.add_argument("--vw", type=float, default=0.5)
     ap.add_argument("--max_kl", type=float, default=0.05)
+    ap.add_argument("--sil"); ap.add_argument("--sil_w", type=float, default=1.0)
     args = ap.parse_args()
     vocab = json.load(open(args.vocab))
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -122,6 +125,30 @@ def main():
         dummy[NAMES.index("cand_mask")][:, :2] = 1
         torch.onnx.export(net, tuple(dummy), args.out, input_names=NAMES, output_names=["logits", "value"],
                           dynamic_axes={n: {0: "batch"} for n in NAMES + ["logits", "value"]}, opset_version=17, dynamo=False)
+        return
+
+    if args.cmd == "sil":
+        s = load(sorted(glob.glob(args.sil + "/*.jsonl.gz")))
+        m = len(s["a"])
+        opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=0.01)
+        rng = np.random.default_rng()
+        stats = {"sil_decisions": m, "sil_runs": int(s["run_idx"].max() + 1)}
+        net.train()
+        for ep in range(args.epochs):
+            perm = rng.permutation(m); ces, accs = [], []
+            for i in range(0, m, args.bs):
+                idx = np.sort(perm[i:i + args.bs])
+                logits, v = net(*batch(s, idx, device))
+                a = torch.from_numpy(s["a"][idx]).to(device)
+                ce = F.cross_entropy(logits, a)
+                vl = F.mse_loss(v, torch.from_numpy(s["ret"][idx]).to(device))
+                loss = args.sil_w * ce + args.vw * vl
+                opt.zero_grad(set_to_none=True); loss.backward()
+                torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5); opt.step()
+                ces.append(ce.item()); accs.append(float((logits.argmax(-1) == a).float().mean()))
+            stats[f"epoch{ep + 1}"] = {"ce": float(np.mean(ces)), "acc": float(np.mean(accs))}
+        torch.save(net.state_dict(), args.out)
+        print(json.dumps(stats))
         return
 
     d = load(sorted(glob.glob(args.data + "/*.jsonl.gz")))

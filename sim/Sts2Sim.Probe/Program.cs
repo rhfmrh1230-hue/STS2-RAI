@@ -23,6 +23,7 @@ return HeadlessLoop.Run(async () =>
         "leak" => await Modes.Leak(),
         "gen" => await Modes.Gen(),
         "vocab" => Modes.WriteVocab(),
+        "humanpicks" => Modes.HumanPicks(),
         "featurize" => Modes.Featurize(),
         "selfplay" => await Modes.SelfPlayMode(),
         "xit" => await Modes.XitMode(),
@@ -132,6 +133,7 @@ static class Modes
         var shard = (Environment.GetEnvironmentVariable("PROBE_SHARD") ?? "0/1").Split('/').Select(int.Parse).ToArray();
         int limit = EnvInt("PROBE_LIMIT", int.MaxValue);
         if (Environment.GetEnvironmentVariable("PROBE_SPLIT") is { } wantSplit) fights = fights.Where(f => SplitOf(f.Scenario.Name) == wantSplit).ToList();
+        if (Environment.GetEnvironmentVariable("PROBE_HARD") == "1") fights = fights.Where(f => f.RoomType.ToLowerInvariant() is "elite" or "boss").ToList();
         int benchReps = EnvInt("PROBE_REPS", 1);
         // repeat each fight with different shuffles (seed suffix) to reduce evaluation noise
         fights = fights.SelectMany(f => Enumerable.Range(0, benchReps).Select(r => r == 0 ? f : f with { Scenario = f.Scenario with { Name = f.Scenario.Name + "#r" + r, Seed = f.Scenario.Seed + "#r" + r } })).ToList();
@@ -148,6 +150,7 @@ static class Modes
                     "beam" => new BeamBot(),
                     "beamwide" => new BeamBot(width: 12, verify: 8, maxNodes: 1500),
                     "rollout" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2),
+                "adaptive" => new RoomAdaptiveBot(new BeamBot(rolloutSeeds: 4, rolloutTurns: 2), new BeamBot(width: 8, rolloutSeeds: 8, rolloutTurns: 3)),
                     "vbeam" => new BeamBot().WithValue(ValueFn()),
                     "vbeamwide" => new BeamBot(width: 8, verify: 8, maxNodes: 900).WithValue(ValueFn(), 3),
                     "net" => new Sts2Sim.Learning.NetBot(NetModel()),
@@ -259,6 +262,18 @@ static class Modes
         return 0;
     }
 
+    /// <summary>The human's card-reward decisions from run history as run-net samples. Env: HP_OUT (file), PROBE_HISTORY.</summary>
+    public static int HumanPicks()
+    {
+        var skipped = new List<string>();
+        string outPath = Environment.GetEnvironmentVariable("HP_OUT") ?? "human_picks.jsonl.gz";
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        var (n, runs) = Sts2Sim.Runs.HumanPicks.Write(RunHistoryScenarios.FindHistoryFiles(Environment.GetEnvironmentVariable("PROBE_HISTORY")), outPath, skipped);
+        Console.WriteLine($"[humanpicks] {n} card rewards from {runs} runs -> {outPath} ({skipped.Count} skipped)");
+        foreach (var g in skipped.GroupBy(s => s[(s.IndexOf(": ") + 2)..]).OrderByDescending(g => g.Count()).Take(5)) Console.WriteLine($"  skip x{g.Count()}: {g.Key}");
+        return 0;
+    }
+
     public static int WriteVocab()
     {
         var path = Environment.GetEnvironmentVariable("GEN_VOCAB") ?? "vocab.json";
@@ -287,6 +302,7 @@ static class Modes
             ICombatBot bot = botName switch
             {
                 "rollout" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2),
+                "adaptive" => new RoomAdaptiveBot(new BeamBot(rolloutSeeds: 4, rolloutTurns: 2), new BeamBot(width: 8, rolloutSeeds: 8, rolloutTurns: 3)),
                 "beam" => new BeamBot(),
                 "greedy" => new BeamBot(width: 1, verify: 0),
                 _ => throw new ArgumentException(botName),
@@ -400,6 +416,7 @@ static class Modes
                 {
                     "net" => new Sts2Sim.Learning.NetBot(model),
                     "rollout" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2),
+                "adaptive" => new RoomAdaptiveBot(new BeamBot(rolloutSeeds: 4, rolloutTurns: 2), new BeamBot(width: 8, rolloutSeeds: 8, rolloutTurns: 3)),
                     "beam" => new BeamBot(),
                     "vbeam" => new BeamBot().WithValue(ValueFn()),
                     "vbeamwide" => new BeamBot(width: 8, verify: 8, maxNodes: 900).WithValue(ValueFn(), 3),
@@ -462,6 +479,7 @@ static class Modes
             ICombatBot inner = combatName switch
             {
                 "rollout" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2),
+                "adaptive" => new RoomAdaptiveBot(new BeamBot(rolloutSeeds: 4, rolloutTurns: 2), new BeamBot(width: 8, rolloutSeeds: 8, rolloutTurns: 3)),
                 "vbeam" => new BeamBot().WithValue(ValueFn()),
                 "beam" => new BeamBot(),
                 _ => new Sts2Sim.Learning.NetBot(model),
@@ -470,6 +488,9 @@ static class Modes
             var policy = new Sts2Sim.Runs.NetRunPolicy(combat, runModel, temp, iter * 7919 + gi);
             var ckpts = new List<(int floor, byte[] bytes, int recs)>();
             var path = new List<string>(); // run decisions along the surviving branch (self-imitation data)
+            var chain = new List<(int floor, byte[] bytes, int recs)>();
+            var chainPath = new List<string>();
+            int chainFloor = -1;
             var tries = new Dictionary<int, int>();
             var rng = new Random(iter * 104729 + gi);
             var sw = Stopwatch.StartNew();
@@ -492,15 +513,17 @@ static class Modes
                 if (res.Won) { won = true; break; }
                 if (res.Error != null) lastErr = res.Error;
                 if (attempts >= maxAttempts || sw.Elapsed.TotalMinutes > budgetMin || ckpts.Count == 0) break;
-                // back off further the more often we died around this floor
+                // keep the furthest branch as the archive; restart a few floors back from it (further the more often
+                // we died around there, plus a random extra), so a bad retry never loses progress
+                if (res.Floor >= chainFloor) { chainFloor = res.Floor; chain = [.. ckpts]; chainPath = [.. path]; }
                 int bucket = res.Floor / 3;
                 int t = tries[bucket] = tries.GetValueOrDefault(bucket) + 1;
-                int back = 1 + t;
-                int idx = Math.Max(0, ckpts.Count - back);
-                ckpts.RemoveRange(idx + 1, ckpts.Count - idx - 1);
-                var (_, bytes, recs) = ckpts[idx];
-                path.RemoveRange(recs, path.Count - recs);
-                ckpts.RemoveAt(idx); // it will be re-added when the resumed run reaches the map again
+                int back = 1 + Math.Min(8, t / 2);
+                while (rng.NextDouble() < 0.4) back++;
+                int idx = Math.Max(0, chain.Count - back);
+                var (_, bytes, recs) = chain[idx];
+                ckpts = chain.Take(idx).ToList(); // the restored checkpoint is re-added when the resumed run reaches the map
+                path = chainPath.Take(recs).ToList();
                 rs = await Sts2Sim.Runs.RunSession.FromCheckpoint(bytes, policy, (ulong)rng.NextInt64());
                 rs.SnapshotCombats = combatName != "net";
                 rs.NativeCombat = new Sts2Sim.Learning.NetBot(model);
@@ -513,7 +536,7 @@ static class Modes
             if (won && runOut != null)
             {
                 foreach (var rec in path)
-                    runOut.WriteLine($"{{\"run\":\"exp{iter}_{gi}\",\"ret\":2,\"won\":1,\"final\":{best}," + rec[1..]);
+                    runOut.WriteLine($"{{\"run\":\"exp{iter}_{gi}\",\"ret\":{(best / 50.0 + 1).ToString("R", System.Globalization.CultureInfo.InvariantCulture)},\"won\":1,\"final\":{best}," + rec[1..]);
                 runOut.Flush();
             }
             Console.WriteLine("EXPLORERESULT " + System.Text.Json.JsonSerializer.Serialize(new { run = gi, character = ch, asc, won, attempts, bestFloor = best, minutes = Math.Round(sw.Elapsed.TotalMinutes, 1), error = lastErr }));

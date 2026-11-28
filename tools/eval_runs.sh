@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$(realpath -m "$1")"; JOBS="${JOBS:-$(( $(nproc) - 2 ))}"
 export DOTNET_ROOT="${DOTNET_ROOT:-$HOME/.dotnet}" PATH="$HOME/.dotnet:$PATH" PROBE_MODE=run
-P="$ROOT/sim/Sts2Sim.Probe/bin/Release/net9.0/Sts2Sim.Probe.dll"
+P="${PROBE_DLL:-$ROOT/sim/Sts2Sim.Probe/bin/Release/net9.0/Sts2Sim.Probe.dll}"
 rm -rf "$OUT"; mkdir -p "$OUT"
 for k in $(seq 0 $((JOBS - 1))); do PROBE_SHARD="$k/$JOBS" dotnet "$P" > "$OUT/$k.log" 2>&1 & done
 wait

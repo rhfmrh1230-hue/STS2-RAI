@@ -221,3 +221,11 @@ public static class RolloutPolicy
         if (!s.IsOver && s.Decision == DecisionKind.Play) await s.Step(new EndTurn());
     }
 }
+
+/// <summary>Spend more search where it matters: one bot for hallway fights, a stronger one for elites and bosses.</summary>
+public sealed class RoomAdaptiveBot(ICombatBot hallway, ICombatBot hard) : ICombatBot
+{
+    public string Name => $"adaptive({hallway.Name}|{hard.Name})";
+    public Task<CombatSession> PlayTurn(CombatSession s) =>
+        (s.RoomType is MegaCrit.Sts2.Core.Rooms.RoomType.Elite or MegaCrit.Sts2.Core.Rooms.RoomType.Boss ? hard : hallway).PlayTurn(s);
+}

@@ -130,7 +130,7 @@ public static class RunHistoryScenarios
         return list;
     }
 
-    static Loadout LoadoutEntering(RunHistoryPlayer p, int floor, List<PlayerMapPointHistoryEntry> laterFloorsReversed,
+    internal static Loadout LoadoutEntering(RunHistoryPlayer p, int floor, List<PlayerMapPointHistoryEntry> laterFloorsReversed,
         PlayerMapPointHistoryEntry here, PlayerMapPointHistoryEntry? previous)
     {
         static SerializableCard Clone(SerializableCard c) => new()
