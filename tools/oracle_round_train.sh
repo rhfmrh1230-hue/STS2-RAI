@@ -12,7 +12,7 @@ rm -rf "$O/snap" "$O/feat"; mkdir -p "$O/snap"
 i=0; for d in ${DATA//,/ }; do cp -r "$d" "$O/snap/$i"; i=$((i+1)); done
 PROBE_MODE=featurize FEAT_IN="$O/snap" FEAT_OUT="$O/feat" "$HOME/.dotnet/dotnet" "$P" 2>&1 | grep -E "samples" | tee "$O/train.log"
 cp "$VOCAB" "$O/feat/vocab.json"
-(cd ml && "$PY" train_imitation.py "$O/feat" "$VOCAB" "$O/model" --init "$INIT" --epochs "$EP" --lr "${LR:-1e-4}" --arch "${ARCH:-mlp}") >> "$O/train.log" 2>&1
+(cd ml && "$PY" train_imitation.py "$O/feat" "$VOCAB" "$O/model" --init "$INIT" --epochs "$EP" --lr "${LR:-1e-4}" --arch "${ARCH:-mlp}" --hard_w "${HARD_W:-1}") >> "$O/train.log" 2>&1
 grep -E "^epoch|best:" "$O/train.log" | tail -3
 "$PY" ml/export_onnx.py "$O/model/model_policy.pt" "$VOCAB" "$O/feat" "$O/policy.onnx" | tail -1
 "$PY" ml/export_onnx.py "$O/model/model_value.pt" "$VOCAB" "$O/feat" "$O/value.onnx" | tail -1

@@ -47,6 +47,7 @@ def main():
     ap.add_argument("--wd", type=float, default=0.02)
     ap.add_argument("--init", default=None)
     ap.add_argument("--arch", default="mlp", choices=["mlp", "tf"])
+    ap.add_argument("--hard_w", type=float, default=1.0, help="loss weight of elite/boss decisions")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -80,8 +81,11 @@ def main():
         for i in range(0, len(perm), args.bs):
             b = to_tensors(arrays, np.sort(perm[i:i + args.bs]), device)
             logits, vw, vh, _ = net(b)
-            pl = F.cross_entropy(logits, b["label"])
-            vl = F.binary_cross_entropy_with_logits(vw, b["won"]) + 0.5 * F.binary_cross_entropy_with_logits(vh, b["hpfrac"])
+            # elite/boss decisions weigh more (g[8], g[9] are the room flags)
+            w = 1 + (args.hard_w - 1) * (b["g"][:, 8] + b["g"][:, 9]).clamp(0, 1)
+            pl = (F.cross_entropy(logits, b["label"], reduction="none") * w).sum() / w.sum()
+            vl = ((F.binary_cross_entropy_with_logits(vw, b["won"], reduction="none")
+                   + 0.5 * F.binary_cross_entropy_with_logits(vh, b["hpfrac"], reduction="none")) * w).sum() / w.sum()
             loss = pl + args.value_w * vl
             opt.zero_grad(set_to_none=True)
             loss.backward()

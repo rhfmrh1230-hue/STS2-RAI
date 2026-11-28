@@ -158,6 +158,10 @@ static class Modes
             : fights.Where((_, i) => i % shard[1] == shard[0]).Take(limit).ToList();
         Console.Error.WriteLine($"[bots] {fights.Count} fights (build {build}), {(queue != null ? "queue " + queue : $"shard {shard[0]}/{shard[1]}")}");
         var botNames = (Environment.GetEnvironmentVariable("BOTS") ?? "random,greedy,beam").Split(',');
+        // TEACH_OUT: record every decision of the bot (training data from individual history fights, e.g. elites/bosses)
+        using StreamWriter? benchTeach = Environment.GetEnvironmentVariable("TEACH_OUT") is { Length: > 0 } bt
+            ? new StreamWriter(new System.IO.Compression.GZipStream(File.Create(Path.Combine(Directory.CreateDirectory(bt).FullName,
+                $"fights_{Environment.ProcessId}.jsonl.gz")), System.IO.Compression.CompressionLevel.Fastest)) : null;
         foreach (var f in mine)
             foreach (var bn in botNames)
             {
@@ -181,6 +185,7 @@ static class Modes
                     "netsearch" => new Sts2Sim.Learning.SearchBot(NetModel(), f.Scenario.Name.GetHashCode()),
                     _ => MakeBot(bn),
                 };
+                if (benchTeach != null) bot = new Sts2Sim.Learning.RecordingTeacherBot(bot, benchTeach, $"b_{f.Scenario.Name}");
                 var r = await BotRunner.PlayCombat(bot, f.Scenario);
                 Console.WriteLine("RESULT " + System.Text.Json.JsonSerializer.Serialize(new
                 {
