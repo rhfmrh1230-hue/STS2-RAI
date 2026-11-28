@@ -504,19 +504,12 @@ public sealed class CombatSession
         }
     }
 
-    static byte[]? _cachedBytes;
-    static SerializableRun? _cachedRun;
 
-    /// <summary>RunState.FromSerializable only reads the save, so the parsed object can be reused for the same base.</summary>
-    static SerializableRun DeserializeCached(byte[] bytes)
-    {
-        if (!ReferenceEquals(bytes, _cachedBytes) || _cachedRun == null || DisableRestoreShortcuts)
-        {
-            _cachedRun = DeserializeRun(bytes);
-            _cachedBytes = bytes;
-        }
-        return _cachedRun;
-    }
+    /// <summary>
+    /// Always parse a fresh copy: RunState.FromSerializable can mutate the save object (seen with mid-run saves), so a cached
+    /// parse made later restores diverge from the original combat. Parsing costs ~0.4 ms.
+    /// </summary>
+    static SerializableRun DeserializeCached(byte[] bytes) => DeserializeRun(bytes);
 
     /// <summary>Turn off restore caches/shortcuts (for A/B fidelity checks).</summary>
     public static bool DisableRestoreShortcuts = Environment.GetEnvironmentVariable("STS2SIM_NO_RESTORE_SHORTCUTS") == "1";

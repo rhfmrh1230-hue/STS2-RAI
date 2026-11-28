@@ -42,7 +42,15 @@ public sealed record RunResult(bool Won, int Floor, int Act, int Hp, int MaxHp, 
 /// </summary>
 public sealed class RunSession
 {
-    public RunState Run { get; }
+    public RunState Run { get; private set; }
+
+    /// <summary>
+    /// Map combats (Monster/Elite/Boss points) start from a pre-combat save through <see cref="CombatSession.FromRun"/>,
+    /// so search bots can snapshot/restore. Combats that start elsewhere (unknown rooms, events) stay native and use
+    /// <see cref="NativeCombat"/> (or the policy's bot if it doesn't need restores).
+    /// </summary>
+    public bool SnapshotCombats;
+    public ICombatBot? NativeCombat;
     public Player Player => Run.Players[0];
     public IRunPolicy Policy { get; }
     public int Combats { get; private set; }
@@ -194,7 +202,8 @@ public sealed class RunSession
         LastEncounter = (Run.CurrentRoom as CombatRoom)?.Encounter?.Id.Entry ?? Run.CurrentRoom?.GetType().Name;
         int hp0 = Player.Creature.CurrentHp;
         var s = await CombatSession.AttachNative(Run, _selector);
-        while (!s.IsOver) s = await Policy.Combat.PlayTurn(s);
+        var bot = NativeCombat ?? Policy.Combat;
+        while (!s.IsOver) s = await bot.PlayTurn(s);
         if (Player.Creature.IsAlive) CombatsWon++;
         Log($"F{Run.TotalFloor} combat {LastEncounter}: {(Player.Creature.IsAlive ? "won" : "LOST")} hp {hp0}->{Player.Creature.CurrentHp}/{Player.Creature.MaxHp}");
         // Headless there is no combat UI, which is what offers the rewards after the victory animation (NCombatUi.OnCombatWon).
@@ -208,6 +217,49 @@ public sealed class RunSession
 
     AbstractRoom? _eventRoom;
     int _eventChoices;
+
+    static readonly System.Reflection.MethodInfo UpdateStats =
+        typeof(RunManager).GetMethod("UpdatePlayerStatsInMapPointHistory", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+    static readonly System.Reflection.MethodInfo ExitRooms =
+        typeof(RunManager).GetMethod("ExitCurrentRooms", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+    /// <summary>
+    /// Enter a combat map point like RunManager.EnterMapPointInternal does (visit, stats, act floor, exit rooms, pull the
+    /// act's next encounter), but start the fight from a serialized pre-combat run so the combat is restorable.
+    /// </summary>
+    async Task EnterCombatPoint(MapPoint next)
+    {
+        var rm = RunManager.Instance;
+        Run.AddVisitedMapCoord(next.coord);
+        if (Run.MapPointHistory.Count > 0) UpdateStats.Invoke(rm, null);
+        Run.ActFloor = next.coord.row + 1;
+        await (Task)ExitRooms.Invoke(rm, null)!;
+        var roomType = next.PointType switch { MapPointType.Elite => RoomType.Elite, MapPointType.Boss => RoomType.Boss, _ => RoomType.Monster };
+        var encounter = Run.Act.PullNextEncounter(roomType);
+        var bytes = CombatSession.SerializeRun(rm.ToSave(null));
+
+        // the combat session installs its own card selector; hand ours back afterwards
+        _selectorScope?.Dispose();
+        _selectorScope = null;
+        Combats++;
+        LastEncounter = encounter.Id.Entry;
+        int hp0 = Player.Creature.CurrentHp;
+        var s = await CombatSession.FromRun(bytes, encounter.Id.Entry);
+        Run = s.Run;
+        while (!s.IsOver) s = await Policy.Combat.PlayTurn(s);
+        if (!ReferenceEquals(CombatSession.Live, s)) throw new InvalidOperationException("combat bot returned a superseded session");
+        Run = s.Run;
+        _selectorScope = CardSelectCmd.UseSelector(_selector);
+        await rm.GenerateMap();
+        if (Player.Creature.IsAlive) CombatsWon++;
+        Log($"F{Run.TotalFloor} combat {LastEncounter}: {(Player.Creature.IsAlive ? "won" : "LOST")} hp {hp0}->{Player.Creature.CurrentHp}/{Player.Creature.MaxHp} (snapshot)");
+        if (Player.Creature.IsAlive && Run.CurrentRoom is CombatRoom cr && cr.Encounter.ShouldGiveRewards)
+        {
+            await Settle();
+            await cr.OfferRoomEndRewards();
+            await Settle();
+        }
+    }
 
     async Task<bool> StepEvent()
     {
@@ -297,7 +349,10 @@ public sealed class RunSession
         if (options.Count == 0) throw new InvalidOperationException($"no map options at {cur?.coord} (room {Run.CurrentRoom?.GetType().Name})");
         var next = Policy.ChooseMapPoint(this, options);
         Log($"F{Run.TotalFloor + 1} -> {next.PointType} {next.coord}");
-        await RunManager.Instance.EnterMapCoord(next.coord);
+        if (SnapshotCombats && next.PointType is MapPointType.Monster or MapPointType.Elite or MapPointType.Boss)
+            await EnterCombatPoint(next);
+        else
+            await RunManager.Instance.EnterMapCoord(next.coord);
     }
 
     /// <summary>TestMode reward hook: take the rewards the policy wants, then close the set.</summary>

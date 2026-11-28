@@ -79,3 +79,61 @@ public sealed class DataGen(string outPath) : IDisposable
 
     public void Dispose() => _out.Dispose();
 }
+
+/// <summary>
+/// Wraps a (search) combat bot and records each turn's decisions for imitation, exactly like <see cref="DataGen"/>:
+/// the turn is replayed from its start to encode every decision with its legal candidates. Works on restorable sessions
+/// (snapshot combats inside full runs). Each combat is written with its outcome when it ends.
+/// </summary>
+public sealed class RecordingTeacherBot(ICombatBot teacher, StreamWriter output, string tag) : ICombatBot
+{
+    readonly List<string> _lines = [];
+    CombatSnapshot? _combatBase;
+    int _hp0, _combatNo;
+    public string Name => "rec-" + teacher.Name;
+    public int Decisions, Missing;
+
+    public async Task<CombatSession> PlayTurn(CombatSession s)
+    {
+        if (!ReferenceEquals(s.Snapshot.BaseRun, _combatBase?.BaseRun)) { _combatBase = s.Snapshot; _lines.Clear(); _hp0 = s.Player.Creature.CurrentHp; }
+        var turnStart = s.Snapshot;
+        int k0 = turnStart.Actions.Count;
+        var after = await teacher.PlayTurn(s);
+        var taken = after.Snapshot.Actions.Skip(k0).ToList();
+        var r = await CombatSession.Restore(turnStart);
+        foreach (var a in taken)
+        {
+            var cands = r.LegalActions();
+            int idx = -1;
+            for (int i = 0; i < cands.Count; i++) if (Equals(cands[i], a)) { idx = i; break; }
+            if (idx < 0) Missing++;
+            else
+            {
+                using var ms = new MemoryStream();
+                using (var w = new Utf8JsonWriter(ms))
+                {
+                    w.WriteStartObject();
+                    w.WriteNumber("a", idx);
+                    w.WritePropertyName("s");
+                    Encoder.WriteState(w, r, cands);
+                    w.WriteEndObject();
+                }
+                var json = Encoding.UTF8.GetString(ms.ToArray());
+                _lines.Add(json[1..^1]);
+            }
+            await r.Step(a);
+        }
+        if (r.IsOver)
+        {
+            bool won = r.Won;
+            int hpEnd = won ? r.Player.Creature.CurrentHp : 0;
+            var head = $"{{\"cid\":{JsonSerializer.Serialize($"{tag}.{_combatNo++}")},\"split\":\"train\",\"won\":{(won ? 1 : 0)},\"hp0\":{_hp0},\"hpEnd\":{hpEnd},\"maxHp\":{r.Player.Creature.MaxHp},\"n\":{_lines.Count},";
+            for (int i = 0; i < _lines.Count; i++) output.WriteLine(head + $"\"t\":{i}," + _lines[i] + "}");
+            output.Flush();
+            Decisions += _lines.Count;
+            _lines.Clear();
+            _combatBase = null;
+        }
+        return r;
+    }
+}
