@@ -12,7 +12,7 @@ import torch
 import torch.nn.functional as F
 
 from sts2ml.data import load_dir, to_tensors
-from sts2ml.model import INPUTS, Net, load_vocab
+from sts2ml.model import INPUTS, Net, load_compatible, load_vocab
 
 
 def evaluate(net, arrays, idx, device, bs=2048):
@@ -45,6 +45,7 @@ def main():
     ap.add_argument("--epochs", type=int, default=12); ap.add_argument("--bs", type=int, default=512)
     ap.add_argument("--lr", type=float, default=3e-4); ap.add_argument("--value_w", type=float, default=0.25)
     ap.add_argument("--wd", type=float, default=0.02)
+    ap.add_argument("--init", default=None)
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -55,6 +56,8 @@ def main():
         test_idx = train_idx
     print(f"samples {meta['samples']} train {len(train_idx)} test {len(test_idx)} device {device}")
     net = Net(load_vocab(args.vocab)).to(device)
+    if args.init:
+        load_compatible(net, torch.load(args.init, map_location=device))
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=args.wd)
     steps = args.epochs * (len(train_idx) // args.bs + 1)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=steps)

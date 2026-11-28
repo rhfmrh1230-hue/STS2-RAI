@@ -234,8 +234,8 @@ static class Modes
     /// <summary>FEAT_IN: dir with *.jsonl.gz (searched recursively); FEAT_OUT: output dir for .npy tensors.</summary>
     public static int Featurize()
     {
-        var inDir = Environment.GetEnvironmentVariable("FEAT_IN") ?? throw new ArgumentException("FEAT_IN");
-        var files = Directory.GetFiles(inDir, "*.jsonl.gz", SearchOption.AllDirectories).OrderBy(f => f).ToList();
+        var inDirs = (Environment.GetEnvironmentVariable("FEAT_IN") ?? throw new ArgumentException("FEAT_IN")).Split(',');
+        var files = inDirs.SelectMany(d => Directory.GetFiles(d, "*.jsonl.gz", SearchOption.AllDirectories)).OrderBy(f => f).ToList();
         Console.WriteLine($"[featurize] {files.Count} files");
         Sts2Sim.Learning.Featurizer.ConvertToNpy(files, Environment.GetEnvironmentVariable("FEAT_OUT") ?? throw new ArgumentException("FEAT_OUT"));
         return 0;
