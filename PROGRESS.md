@@ -37,7 +37,13 @@
 게임이 설치된 Windows PC의 `Slay the Spire 2/data_sts2_windows_x86_64/*.dll`과 `release_info.json`을
 저장소 루트의 `_gamelib/`로 복사한다(약 95MB). DLL은 OS 무관한 .NET 어셈블리라 리눅스에서 그대로 동작한다.
 **검증된 게임 버전: v0.111.1.** 게임이 패치되면 DLL을 다시 복사하고 `sim/README.md`의 sweep/snapshot/replay 검증을 다시 돌린다.
-게임 파일은 개인 용도로만 옮기고 커밋/배포하지 않는다.
+게임 파일은 개인 용도로만 옮기고 커밋/배포하지 않는다 (저장소는 공개).
+
+쉬운 방법 두 가지:
+- **SteamCMD로 받기 (권장, 게임 패치 때도 같은 명령):** 게임을 소유한 Steam 계정으로
+  `tools/fetch_gamelib_steamcmd.sh <스팀아이디>` → Windows 빌드(앱 2868840)를 받아 `_gamelib/`을 채운다. 처음엔 Steam Guard 코드를 묻는다.
+- **기존 PC에서 압축해 옮기기:** 기존 PC에서 `tools/pack_gamelib.sh` (약 39MB `_userdata/gamelib_<버전>.tar.gz`) →
+  scp/USB로 새 PC 저장소 루트에 복사 → `tar xzf gamelib_<버전>.tar.gz`.
 
 ### 3.2 Docker (권장: Ubuntu 18.04 같은 오래된 호스트에서도 동작)
 ```bash
