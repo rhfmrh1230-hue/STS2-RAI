@@ -11,3 +11,6 @@ _userdata/
 # ML artifacts
 *.pt
 *.onnx
+# Shareable user data (own single-player run history, raw training data, models) is tracked under userdata/
+!userdata/**/*.pt
+!userdata/**/*.onnx

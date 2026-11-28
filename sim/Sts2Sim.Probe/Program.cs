@@ -34,6 +34,7 @@ return HeadlessLoop.Run(async () =>
         "run" => await Modes.RunMode(),
         "explore" => await Modes.Explore(),
         "resume" => await Modes.Resume(),
+        "fight" => await Modes.Fight(),
         var m => throw new ArgumentException($"unknown PROBE_MODE {m}"),
     };
 });
@@ -396,6 +397,15 @@ static class Modes
         "rolldj" => new BeamBot(weights: new HeuristicWeights(JunkCard: 3), rolloutSeeds: 4, rolloutTurns: 2) { Diverse = true },
         "rolldjt" => new BeamBot(weights: new HeuristicWeights(JunkCard: 3, Threat: 0.5), rolloutSeeds: 4, rolloutTurns: 2) { Diverse = true },
         "rolldjt1" => new BeamBot(weights: new HeuristicWeights(JunkCard: 3, Threat: 1.0), rolloutSeeds: 4, rolloutTurns: 2) { Diverse = true },
+        "vb3" => new BeamBot(weights: new HeuristicWeights(JunkCard: 3), value: ValueFn(), valueSeeds: 3) { Diverse = true },
+        "vb6" => new BeamBot(weights: new HeuristicWeights(JunkCard: 3), value: ValueFn(), valueSeeds: 6) { Diverse = true },
+        "vb3t1" => new BeamBot(weights: new HeuristicWeights(JunkCard: 3), value: ValueFn(), valueSeeds: 3) { Diverse = true, RolloutBot = new Sts2Sim.Learning.NetBot(NetModel()), ValueTurns = 1 },
+        "vb4t2" => new BeamBot(weights: new HeuristicWeights(JunkCard: 3), value: ValueFn(), valueSeeds: 4) { Diverse = true, RolloutBot = new Sts2Sim.Learning.NetBot(NetModel()), ValueTurns = 2 },
+        "oracle" => new OracleBot(),
+        "oracle10" => new OracleBot(frontier: 10, linesPerNode: 6),
+        "oracle16" => new OracleBot(frontier: 16, linesPerNode: 6),
+        "oraclen" => new OracleBot(policy: NetModel(), netLines: 4),
+        "oracle10n" => new OracleBot(frontier: 10, linesPerNode: 6, policy: NetModel(), netLines: 6),
         "rolldj8" => new BeamBot(width: 8, weights: new HeuristicWeights(JunkCard: 3), rolloutSeeds: 8, rolloutTurns: 2) { Diverse = true },
         "vbeam" => new BeamBot().WithValue(ValueFn()),
         "beam" => new BeamBot(),
@@ -792,6 +802,47 @@ static class Modes
     }
 
     /// <summary>
+    /// Re-attack one fight from a saved pre-combat run (e.g. a resume pre_*.bin) with a grid of deep-search
+    /// configurations (HP weight x potion thrift x diverse x width x rollout turns); this process plays configs
+    /// shard, shard+J, ... Each fight's decisions go to TEACH_OUT; prints FIGHTRESULT per config.
+    /// Env: FIGHT_RUN, FIGHT_ENC, PROBE_SHARD, TEACH_OUT, BOSS_R, BOSS_NODES.
+    /// </summary>
+    public static async Task<int> Fight()
+    {
+        var bytes = File.ReadAllBytes(Environment.GetEnvironmentVariable("FIGHT_RUN") ?? throw new ArgumentException("FIGHT_RUN"));
+        string enc = Environment.GetEnvironmentVariable("FIGHT_ENC") ?? throw new ArgumentException("FIGHT_ENC");
+        var shard = (Environment.GetEnvironmentVariable("PROBE_SHARD") ?? "0/1").Split('/').Select(int.Parse).ToArray();
+        var grid = (from hp in new[] { 1.0, 2.0, 3.0, 5.0 }
+                    from pot in new[] { 0.25, 1.0 }
+                    from diverse in new[] { false, true }
+                    from width in new[] { 12, 16 }
+                    from turns in new[] { 4, 6 }
+                    select (hp, pot, diverse, width, turns)).ToList();
+        StreamWriter? teach = Environment.GetEnvironmentVariable("TEACH_OUT") is { Length: > 0 } td
+            ? new StreamWriter(new System.IO.Compression.GZipStream(File.Create(Path.Combine(Directory.CreateDirectory(td).FullName, $"fight_{shard[0]}.jsonl.gz")), System.IO.Compression.CompressionLevel.Fastest))
+            : null;
+        for (int k = shard[0]; k < grid.Count; k += shard[1])
+        {
+            var c = grid[k];
+            ICombatBot bot = new BeamBot(width: c.width, verify: c.width, maxNodes: EnvInt("BOSS_NODES", 2000),
+                weights: new HeuristicWeights(Hp: c.hp, PotionCostBossFactor: c.pot), rolloutSeeds: EnvInt("BOSS_R", 16), rolloutTurns: c.turns) { Diverse = c.diverse };
+            Sts2Sim.Learning.CombatEndInfo? end = null;
+            if (teach != null) bot = new Sts2Sim.Learning.RecordingTeacherBot(bot, teach, $"fight{k}") { CombatEnded = e => end = e };
+            var sw = Stopwatch.StartNew();
+            var s = await CombatSession.FromRun(bytes, enc);
+            int hp0 = s.Player.Creature.CurrentHp;
+            while (!s.IsOver) s = await bot.PlayTurn(s);
+            Console.WriteLine("FIGHTRESULT " + System.Text.Json.JsonSerializer.Serialize(new
+            {
+                cfg = k, c.hp, c.pot, c.diverse, c.width, c.turns, won = s.Won, hp0, hpEnd = s.Player.Creature.CurrentHp,
+                potions = s.Player.Potions.Count(), turnsPlayed = end?.Turns, enemyHpLeft = end?.EnemyHpLeft, sec = Math.Round(sw.Elapsed.TotalSeconds),
+            }));
+        }
+        teach?.Dispose();
+        return 0;
+    }
+
+    /// <summary>
     /// Resume a real run from its history file at a floor (default: start of the last act reached) and play it out.
     /// The history only has the player's state, so run-level state (RNG positions, relic pools, odds) comes from a fresh
     /// run of the same seed. Each of RESUME_N targets is Go-Explored: checkpoint before every map move, on death restore a
@@ -801,6 +852,56 @@ static class Modes
     /// Env: RESUME_FILE, RESUME_FLOOR, RESUME_N, RESUME_FORCE, EXPLORE_MAX, EXPLORE_MIN, RUN_COMBAT, NET_MODEL, RUN_MODEL,
     /// RUN_T, RUN_VERBOSE, PROBE_SHARD, EXPLORE_RESEED.
     /// </summary>
+    /// <summary>
+    /// Write the just-finished sim run as a game run-history file (same fields as RunHistoryUtilities.CreateRunHistoryEntry,
+    /// no badges), keeping per target only the furthest attempt (floor, then HP entering the last floor).
+    /// File: HIST_OUT/&lt;real start time&gt;_sim_t&lt;target&gt;.run
+    /// </summary>
+    static void SaveSimHistory(MegaCrit.Sts2.Core.Runs.RunHistory real, string dir, int target, Sts2Sim.Runs.RunResult res, ref double best)
+    {
+        var rm = MegaCrit.Sts2.Core.Runs.RunManager.Instance;
+        var run = rm.ToSave(null);
+        var last = run.MapPointHistory.LastOrDefault(a => a.Count > 0);
+        var prev = run.MapPointHistory.SelectMany(a => a).Reverse().Skip(1).FirstOrDefault();
+        double score = res.Won ? 1e9 : res.Floor * 1000 + (prev?.PlayerStats.FirstOrDefault()?.CurrentHp ?? 0);
+        if (score <= best) return;
+        best = score;
+        var room = last?.LastOrDefault()?.Rooms.LastOrDefault();
+        var killedEnc = MegaCrit.Sts2.Core.Models.ModelId.none;
+        var killedEv = MegaCrit.Sts2.Core.Models.ModelId.none;
+        if (!res.Won && room?.ModelId is { } mid)
+        {
+            if (room.RoomType is MegaCrit.Sts2.Core.Rooms.RoomType.Monster or MegaCrit.Sts2.Core.Rooms.RoomType.Elite or MegaCrit.Sts2.Core.Rooms.RoomType.Boss) killedEnc = mid;
+            else if (room.RoomType == MegaCrit.Sts2.Core.Rooms.RoomType.Event) killedEv = mid;
+        }
+        var hist = new MegaCrit.Sts2.Core.Runs.RunHistory
+        {
+            SchemaVersion = real.SchemaVersion,
+            BuildId = real.BuildId,
+            PlatformType = real.PlatformType,
+            GameMode = real.GameMode,
+            Win = res.Won,
+            KilledByEncounter = killedEnc,
+            KilledByEvent = killedEv,
+            WasAbandoned = false,
+            Seed = real.Seed,
+            StartTime = real.StartTime,
+            RunTime = real.RunTime,
+            Ascension = real.Ascension,
+            Players = [.. run.Players.Select(p => new MegaCrit.Sts2.Core.Runs.RunHistoryPlayer
+            {
+                Id = p.NetId, Character = p.CharacterId!, Deck = p.Deck, Relics = p.Relics, Potions = p.Potions, Badges = [], MaxPotionSlotCount = p.MaxPotionSlotCount,
+            })],
+            Acts = real.Acts,
+            Modifiers = real.Modifiers,
+            MapPointHistory = run.MapPointHistory,
+        };
+        var json = MegaCrit.Sts2.Core.Saves.JsonSerializationUtility.ToJson(hist);
+        var file = Path.Combine(dir, $"{real.StartTime}_sim_t{target}.run");
+        File.WriteAllText(file, json);
+        Console.Error.WriteLine($"[resume] t{target} history -> {Path.GetFileName(file)} (floor {res.Floor}, killed {killedEnc.Entry})");
+    }
+
     public static async Task<int> Resume()
     {
         string file = Environment.GetEnvironmentVariable("RESUME_FILE") ?? throw new ArgumentException("RESUME_FILE");
@@ -821,6 +922,7 @@ static class Modes
             $"deck {lo.Deck.Count} relics [{string.Join(",", lo.Relics.Select(r => r.Id!.Entry))}] potions [{string.Join(",", lo.Potions.Select(x => x.Id!.Entry))}]");
         var teachWriters = new List<StreamWriter>();
         var sw0 = Stopwatch.StartNew();
+        string? histDir = Environment.GetEnvironmentVariable("HIST_OUT") is { Length: > 0 } hd ? Directory.CreateDirectory(hd).FullName : null;
         for (int i = 0; i < n; i++)
         {
             int gi = i * shard[1] + shard[0];
@@ -865,6 +967,8 @@ static class Modes
                     fights++;
                     double score = e.Won ? 1e6 + e.HpEnd : -e.EnemyHpLeft;
                     Console.Error.WriteLine($"[resume] target {target} {bestEnc} fight {fights}: won {e.Won} turns {e.Turns} enemy hp left {e.EnemyHpLeft}/{e.EnemyMaxHp} player hp {e.Hp0}->{e.HpEnd}");
+                    // every entry state, so the fight can be re-attacked from the best one (PROBE_MODE=fight)
+                    File.WriteAllBytes(Path.Combine(dir, $"pre_{bestEnc}_t{target}_f{fights}_hp{e.Hp0}.bin"), e.Base.BaseRun);
                     if (score <= bestScore) return;
                     bestScore = score;
                     var stem = Path.Combine(dir, $"best_{bestEnc}_t{target}");
@@ -895,7 +999,10 @@ static class Modes
             sp.Gold = gold;
             save.CurrentActIndex = act;
             save.VisitedMapCoords = [];
-            while (save.MapPointHistory.Count <= act) save.MapPointHistory.Add([]);
+            // the real acts before `act` (and floors of this act before the resume floor): floor numbers (TotalFloor sums
+            // these), floor_added_to_deck and the written history then continue the real run
+            int actFloor0 = (floor ?? 0) == 0 ? 0 : floor!.Value - 1 - h.MapPointHistory.Take(act).Sum(a => a.Count);
+            save.MapPointHistory = [.. h.MapPointHistory.Take(act).Select(a => a.ToList()), h.MapPointHistory[act].Take(Math.Max(0, actFloor0)).ToList()];
             foreach (var e in seen) if (!save.EventsSeen.Contains(e)) save.EventsSeen.Add(e);
             var start = CombatSession.SerializeRun(save);
 
@@ -906,6 +1013,7 @@ static class Modes
             var path = new List<string>();      // trace of the surviving branch
             var chainPath = new List<string>();
             int chainFloor = -1, attempts = 0, best = 0;
+            double bestHistScore = double.NegativeInfinity;
             var tries = new Dictionary<int, int>();
             Sts2Sim.Runs.RunResult res;
             Sts2Sim.Runs.RunSession.TraceCap = 1_000_000; // checkpoints index into the trace
@@ -920,6 +1028,11 @@ static class Modes
                 var seg = rs;
                 rs.CheckpointSink = (r, b) => ckpts.Add((r.Run.TotalFloor, b, path.Count + seg.Trace.Count));
                 res = await rs.Play();
+                if (histDir != null)
+                {
+                    try { SaveSimHistory(h, histDir, gi, res, ref bestHistScore); }
+                    catch (Exception ex) { Console.Error.WriteLine($"[resume] history dump failed: {ex.GetType().Name}: {ex.Message.Split('\n')[0]}"); }
+                }
                 rs.Dispose();
                 path.AddRange(rs.Trace);
                 best = Math.Max(best, res.Floor);

@@ -87,7 +87,9 @@ public sealed class BeamBot(int width = 6, int maxDepth = 14, int verify = 5, in
     readonly Random _rng = new(12345);
     /// <summary>Policy for rollout turns (e.g. the combat net); default = power-weighted random play.</summary>
     public ICombatBot? RolloutBot { get; init; }
-    public string Name => value != null ? $"vbeam{width}v{verify}s{valueSeeds}" : verify <= 0 ? $"greedy{width}" : rolloutSeeds > 0 ? $"beam{width}v{verify}r{rolloutSeeds}x{rolloutTurns}{(RolloutBot != null ? "n" : "")}{(Diverse ? "d" : "")}{(_w.JunkCard != 0 ? "j" : "")}{(_w.Threat != 0 ? $"t{_w.Threat}" : "")}" : $"beam{width}v{verify}";
+    /// <summary>Value mode: turns played by <see cref="RolloutBot"/> after the candidate line before the value net scores the state.</summary>
+    public int ValueTurns { get; init; }
+    public string Name => value != null ? $"vbeam{width}v{verify}s{valueSeeds}{(ValueTurns > 0 ? $"t{ValueTurns}" : "")}{(Diverse ? "d" : "")}" : verify <= 0 ? $"greedy{width}" : rolloutSeeds > 0 ? $"beam{width}v{verify}r{rolloutSeeds}x{rolloutTurns}{(RolloutBot != null ? "n" : "")}{(Diverse ? "d" : "")}{(_w.JunkCard != 0 ? "j" : "")}{(_w.Threat != 0 ? $"t{_w.Threat}" : "")}" : $"beam{width}v{verify}";
     public long NodesExpanded { get; private set; }
 
     sealed record Line(CombatSnapshot Snap, double Quick, bool CanStop, bool Terminal, (int, int, int, int) Sig = default);
@@ -105,7 +107,7 @@ public sealed class BeamBot(int width = 6, int maxDepth = 14, int verify = 5, in
         return pick;
     }
 
-    static (int, int, int, int) Signature(CombatSession s)
+    internal static (int, int, int, int) Signature(CombatSession s)
     {
         var me = s.Player.Creature;
         int enemyHp = 0, enemyBlock = 0;
@@ -172,10 +174,10 @@ public sealed class BeamBot(int width = 6, int maxDepth = 14, int verify = 5, in
                 {
                     var r = await CombatSession.Restore(c.Snap);
                     await r.Step(new Reseed(seedBase + (ulong)k));
-                    int potsBefore = r.Player.Potions.Count();
                     await r.Step(new EndTurn());
+                    for (int t = 0; t < ValueTurns && !r.IsOver && RolloutBot != null; t++) r = await RolloutBot.PlayTurn(r);
                     double v = r.IsOver ? Learning.Reward.Terminal(r) : value(r);
-                    sum += v - potionCost * Math.Max(0, rootPotions - potsBefore);
+                    sum += v - potionCost * Math.Max(0, rootPotions - r.Player.Potions.Count());
                 }
                 double avg = sum / valueSeeds;
                 if (avg > bestAvg) { bestAvg = avg; bestLine = c.Snap; }

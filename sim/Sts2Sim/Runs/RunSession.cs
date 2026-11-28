@@ -183,10 +183,25 @@ public sealed class RunSession
             if (!IsOver()) error = "step limit";
         }
         catch (Exception e) { error = $"{e.GetType().Name}: {e.Message.Split('\n')[0]} @ {e.StackTrace?.Split('\n').FirstOrDefault(l => l.Contains("MegaCrit") || l.Contains("Sts2Sim"))?.Trim()}"; }
-        finally { RewardsSet.testSelector = null; }
+        finally { RewardsSet.testSelector = null; WriteFloorStats(Run); }
         bool won = GameShim.RunWon;
         return new RunResult(won && error == null, Run.TotalFloor, Run.CurrentActIndex + 1, Player.Creature.CurrentHp, Player.Creature.MaxHp,
             Combats, CombatsWon, Player.Creature.IsDead && !won ? LastEncounter : null, error, sw.Elapsed.TotalMilliseconds, Player.Gold, Player.Deck.Cards.Count);
+    }
+
+    /// <summary>
+    /// What RunManager.UpdatePlayerStatsInMapPointHistory records (gold, HP, max HP at the end of a floor); the game
+    /// skips it in test mode, which left these fields 0 in sim run histories.
+    /// </summary>
+    public static void WriteFloorStats(RunState run)
+    {
+        foreach (var p in run.Players)
+            if (run.CurrentMapPointHistoryEntry?.GetEntry(p.NetId) is { } e)
+            {
+                e.CurrentGold = p.Gold;
+                e.CurrentHp = p.Creature.CurrentHp;
+                e.MaxHp = p.Creature.MaxHp;
+            }
     }
 
     bool IsOver() => GameShim.RunWon || Player.Creature.IsDead || Run.IsGameOver;
@@ -292,7 +307,7 @@ public sealed class RunSession
     {
         var rm = RunManager.Instance;
         Run.AddVisitedMapCoord(next.coord);
-        if (Run.MapPointHistory.Count > 0) UpdateStats.Invoke(rm, null);
+        if (Run.MapPointHistory.Count > 0) WriteFloorStats(Run);
         Run.ActFloor = next.coord.row + 1;
         await (Task)ExitRooms.Invoke(rm, null)!;
         var roomType = next.PointType switch { MapPointType.Elite => RoomType.Elite, MapPointType.Boss => RoomType.Boss, _ => RoomType.Monster };
@@ -404,6 +419,7 @@ public sealed class RunSession
     async Task MoveOnMap()
     {
         await Settle(); // e.g. The Architect's PROCEED wins the run asynchronously
+        WriteFloorStats(Run); // the floor being left (the game's own update is a no-op in test mode)
         if (IsOver()) return;
         var cur = Run.CurrentMapPoint;
         IReadOnlyList<MapPoint> options = cur == null ? [Run.Map.StartingMapPoint] : cur.Children.OrderBy(c => c.coord.col).ToList();

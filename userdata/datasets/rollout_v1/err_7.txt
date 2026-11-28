@@ -1,0 +1,16 @@
+[gen] 10/161 combats, 228 decisions, won 10, failed 0, missing 0, 1.4 min
+[gen] 20/161 combats, 466 decisions, won 20, failed 0, missing 0, 2.5 min
+[gen] 30/161 combats, 760 decisions, won 29, failed 0, missing 0, 4.6 min
+[gen] 40/161 combats, 1026 decisions, won 38, failed 0, missing 0, 6.1 min
+[gen] 50/161 combats, 1210 decisions, won 48, failed 0, missing 0, 7.0 min
+[gen] 60/161 combats, 1395 decisions, won 58, failed 0, missing 0, 8.2 min
+[gen] 70/161 combats, 1643 decisions, won 67, failed 0, missing 0, 9.1 min
+[gen] 80/161 combats, 1874 decisions, won 77, failed 0, missing 0, 10.8 min
+[gen] 90/161 combats, 2163 decisions, won 87, failed 0, missing 0, 12.3 min
+[gen] 100/161 combats, 2438 decisions, won 96, failed 0, missing 0, 13.7 min
+[gen] 110/161 combats, 2690 decisions, won 105, failed 0, missing 0, 15.2 min
+[gen] 120/161 combats, 2955 decisions, won 114, failed 0, missing 0, 16.5 min
+[gen] 130/161 combats, 3245 decisions, won 123, failed 0, missing 0, 18.7 min
+[gen] 140/161 combats, 3487 decisions, won 133, failed 0, missing 0, 19.7 min
+[gen] 150/161 combats, 3756 decisions, won 142, failed 0, missing 0, 21.2 min
+[gen] 160/161 combats, 4019 decisions, won 152, failed 0, missing 0, 22.8 min

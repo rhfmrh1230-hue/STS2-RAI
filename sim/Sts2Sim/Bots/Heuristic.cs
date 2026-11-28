@@ -20,6 +20,7 @@ public sealed record HeuristicWeights(
     double Star = 1.0,
     double JunkCard = 0.0,
     double Threat = 0.0,
+    bool FlatPotionCost = false,
     double Win = 1000.0,
     double Death = 1000.0);
 
@@ -70,7 +71,7 @@ public static class Heuristic
     }
 
     /// <summary>Potions are a run resource; spending them is cheaper in fights that matter more.</summary>
-    public static double PotionCost(CombatSession s, HeuristicWeights w) => s.RoomType switch
+    public static double PotionCost(CombatSession s, HeuristicWeights w) => w.FlatPotionCost ? w.PotionCost : s.RoomType switch
     {
         MegaCrit.Sts2.Core.Rooms.RoomType.Boss => w.PotionCost * w.PotionCostBossFactor,
         MegaCrit.Sts2.Core.Rooms.RoomType.Elite => w.PotionCost * w.PotionCostEliteFactor,

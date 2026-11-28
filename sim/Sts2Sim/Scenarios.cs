@@ -40,7 +40,12 @@ public static class RunHistoryScenarios
             foreach (var steam in SafeDirs(Path.Combine(user, "AppData/Roaming/SlayTheSpire2/steam")))
                 foreach (var profile in SafeDirs(steam).Where(p => Path.GetFileName(p).StartsWith("profile")))
                     roots.Add(Path.Combine(profile, "saves/history"));
-        return roots.Where(Directory.Exists).SelectMany(r => Directory.GetFiles(r, "*.run")).OrderBy(f => f);
+        var found = roots.Where(Directory.Exists).SelectMany(r => Directory.GetFiles(r, "*.run")).OrderBy(f => f).ToList();
+        if (found.Count > 0) return found;
+        // no Windows game install visible (plain Linux / Docker): the copy restored by tools/setup_userdata.sh
+        foreach (var local in new[] { "_userdata/history", "userdata/history" })
+            if (Directory.Exists(local)) return Directory.GetFiles(local, "*.run", SearchOption.AllDirectories).OrderBy(f => f);
+        return found;
     }
 
     static IEnumerable<string> SafeDirs(string d) => Directory.Exists(d) ? Directory.GetDirectories(d) : [];

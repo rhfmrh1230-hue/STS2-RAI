@@ -1,0 +1,3 @@
+SentryGodotInitializer: Sentry GDExtension not loaded in this process; skipping. If you see this in a running game (not during project export or IDE script analysis), check Godot's log for extension load failures.
+[boot] 2251ms cards=596 encounters=85
+[gen] done: 161 combats, 4378 decisions, won 145, failed 0, missing 0, 24.4 min
