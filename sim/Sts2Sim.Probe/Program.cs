@@ -27,6 +27,7 @@ return HeadlessLoop.Run(async () =>
         "selfplay" => await Modes.SelfPlayMode(),
         "xit" => await Modes.XitMode(),
         "run" => await Modes.RunMode(),
+        "explore" => await Modes.Explore(),
         var m => throw new ArgumentException($"unknown PROBE_MODE {m}"),
     };
 });
@@ -103,6 +104,21 @@ static class Modes
     /// Benchmark bots on the fights that ended the user's lost runs (from run history).
     /// Env: BOTS=random,greedy,beam  PROBE_SHARD=k/N  PROBE_LIMIT=n. Prints one "RESULT {json}" line per (bot, scenario).
     /// </summary>
+    static Sts2Sim.Learning.OnnxModel? _valueModel;
+    /// <summary>Value for search: P(win) + 0.5 * E[hp fraction] from VALUE_MODEL (default NET_MODEL).</summary>
+    static Func<CombatSession, double> ValueFn()
+    {
+        var path = Environment.GetEnvironmentVariable("VALUE_MODEL");
+        var m = path is { Length: > 0 } ? (_valueModel ??= new Sts2Sim.Learning.OnnxModel(path)) : NetModel();
+        return s =>
+        {
+            var x = Sts2Sim.Learning.OnnxModel.Featurize(s, s.LegalActions());
+            if (x == null) return 0.5;
+            var o = m.Run(x);
+            return o.Win + 0.5 * o.HpFrac;
+        };
+    }
+
     static Sts2Sim.Learning.OnnxModel? _netModel;
     static Sts2Sim.Learning.OnnxModel NetModel() =>
         _netModel ??= new Sts2Sim.Learning.OnnxModel(Environment.GetEnvironmentVariable("NET_MODEL") ?? throw new ArgumentException("NET_MODEL"));
@@ -132,6 +148,8 @@ static class Modes
                     "beam" => new BeamBot(),
                     "beamwide" => new BeamBot(width: 12, verify: 8, maxNodes: 1500),
                     "rollout" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2),
+                    "vbeam" => new BeamBot().WithValue(ValueFn()),
+                    "vbeamwide" => new BeamBot(width: 8, verify: 8, maxNodes: 900).WithValue(ValueFn(), 3),
                     "net" => new Sts2Sim.Learning.NetBot(NetModel()),
                     "netsearch" => new Sts2Sim.Learning.SearchBot(NetModel(), f.Scenario.Name.GetHashCode()),
                     _ => throw new ArgumentException(bn),
@@ -383,6 +401,8 @@ static class Modes
                     "net" => new Sts2Sim.Learning.NetBot(model),
                     "rollout" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2),
                     "beam" => new BeamBot(),
+                    "vbeam" => new BeamBot().WithValue(ValueFn()),
+                    "vbeamwide" => new BeamBot(width: 8, verify: 8, maxNodes: 900).WithValue(ValueFn(), 3),
                     "netsearch" => new Sts2Sim.Learning.SearchBot(model, gi),
                     _ => throw new ArgumentException(combatName),
                 };
@@ -409,6 +429,84 @@ static class Modes
         rec?.Dispose();
         combatRec?.Dispose();
         teacherRec?.Dispose();
+        return 0;
+    }
+
+    /// <summary>
+    /// Go-Explore over full runs: checkpoint before every map move; on death restore a few floors back with all run RNG
+    /// re-randomized and keep going until the run is won (or the budget runs out). Combat = RUN_COMBAT bot; every combat's
+    /// decisions are recorded to TEACH_OUT (honest search decisions, valid training data even on failed branches).
+    /// Winning trajectories' checkpoints go to CKPT_OUT/&lt;char&gt;_&lt;id&gt;/ for curriculum self-play.
+    /// Env: RUN_N targets per process, RUN_ASC, RUN_CHAR, NET_MODEL, RUN_MODEL, RUN_T, RUN_COMBAT, EXPLORE_MAX (attempts),
+    /// EXPLORE_MIN (minutes per target), PROBE_SHARD, SP_ITER.
+    /// </summary>
+    public static async Task<int> Explore()
+    {
+        int n = EnvInt("RUN_N", 1), asc = EnvInt("RUN_ASC", 10), iter = EnvInt("SP_ITER", 0), maxAttempts = EnvInt("EXPLORE_MAX", 80);
+        double budgetMin = double.Parse(Environment.GetEnvironmentVariable("EXPLORE_MIN") ?? "60", System.Globalization.CultureInfo.InvariantCulture);
+        var shard = (Environment.GetEnvironmentVariable("PROBE_SHARD") ?? "0/1").Split('/').Select(int.Parse).ToArray();
+        var chars = ModelDb.AllCharacters.Select(c => c.Id.Entry).ToList();
+        var model = NetModel();
+        using var runModel = Environment.GetEnvironmentVariable("RUN_MODEL") is { Length: > 0 } rp ? new Sts2Sim.Runs.RunModel(rp) : null;
+        double temp = double.Parse(Environment.GetEnvironmentVariable("RUN_T") ?? "0.5", System.Globalization.CultureInfo.InvariantCulture);
+        string combatName = Environment.GetEnvironmentVariable("RUN_COMBAT") ?? "rollout";
+        string? teachDir = Environment.GetEnvironmentVariable("TEACH_OUT"), ckptDir = Environment.GetEnvironmentVariable("CKPT_OUT");
+        using StreamWriter? teach = teachDir == null ? null : new StreamWriter(new System.IO.Compression.GZipStream(
+            File.Create(Path.Combine(Directory.CreateDirectory(teachDir).FullName, $"explore_{iter}_{shard[0]}.jsonl.gz")), System.IO.Compression.CompressionLevel.Fastest));
+        for (int i = 0; i < n; i++)
+        {
+            int gi = i * shard[1] + shard[0];
+            string ch = Environment.GetEnvironmentVariable("RUN_CHAR") ?? chars[(gi + iter) % chars.Count];
+            ICombatBot inner = combatName switch
+            {
+                "rollout" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2),
+                "vbeam" => new BeamBot().WithValue(ValueFn()),
+                "beam" => new BeamBot(),
+                _ => new Sts2Sim.Learning.NetBot(model),
+            };
+            ICombatBot combat = teach != null && combatName != "net" ? new Sts2Sim.Learning.RecordingTeacherBot(inner, teach, $"exp{iter}_{gi}") : inner;
+            var policy = new Sts2Sim.Runs.NetRunPolicy(combat, runModel, temp, iter * 7919 + gi);
+            var ckpts = new List<(int floor, byte[] bytes)>();
+            var tries = new Dictionary<int, int>();
+            var rng = new Random(iter * 104729 + gi);
+            var sw = Stopwatch.StartNew();
+            var rs = Sts2Sim.Runs.RunSession.Create(ch, asc, $"EXP{iter}_{gi}", policy);
+            rs.SnapshotCombats = combatName != "net";
+            rs.NativeCombat = new Sts2Sim.Learning.NetBot(model);
+            int attempts = 0, best = 0;
+            bool won = false;
+            string? lastErr = null;
+            while (true)
+            {
+                attempts++;
+                rs.CheckpointSink = (r, b) => ckpts.Add((r.Run.TotalFloor, b));
+                var res = await rs.Play();
+                rs.Dispose();
+                policy.Records.Clear();
+                best = Math.Max(best, res.Floor);
+                Console.Error.WriteLine($"[explore] {ch} #{gi} attempt {attempts}: floor {res.Floor} act {res.Act} won {res.Won} err {res.Error} ({sw.Elapsed.TotalMinutes:F1} min)");
+                if (res.Won) { won = true; break; }
+                if (res.Error != null) lastErr = res.Error;
+                if (attempts >= maxAttempts || sw.Elapsed.TotalMinutes > budgetMin || ckpts.Count == 0) break;
+                // back off further the more often we died around this floor
+                int bucket = res.Floor / 3;
+                int t = tries[bucket] = tries.GetValueOrDefault(bucket) + 1;
+                int back = 1 + t;
+                int idx = Math.Max(0, ckpts.Count - back);
+                ckpts.RemoveRange(idx + 1, ckpts.Count - idx - 1);
+                var (_, bytes) = ckpts[idx];
+                ckpts.RemoveAt(idx); // it will be re-added when the resumed run reaches the map again
+                rs = await Sts2Sim.Runs.RunSession.FromCheckpoint(bytes, policy, (ulong)rng.NextInt64());
+                rs.SnapshotCombats = combatName != "net";
+                rs.NativeCombat = new Sts2Sim.Learning.NetBot(model);
+            }
+            if (won && ckptDir != null)
+            {
+                var dir = Directory.CreateDirectory(Path.Combine(ckptDir, $"{ch}_A{asc}_{iter}_{gi}")).FullName;
+                foreach (var (floor, bytes) in ckpts) File.WriteAllBytes(Path.Combine(dir, $"floor_{floor:D2}.bin"), bytes);
+            }
+            Console.WriteLine("EXPLORERESULT " + System.Text.Json.JsonSerializer.Serialize(new { run = gi, character = ch, asc, won, attempts, bestFloor = best, minutes = Math.Round(sw.Elapsed.TotalMinutes, 1), error = lastErr }));
+        }
         return 0;
     }
 

@@ -66,11 +66,17 @@ public sealed class RandomBot(int seed = 0) : ICombatBot
 /// search, and the enemy turn's own randomness is seen in verification.</para>
 /// </summary>
 public sealed class BeamBot(int width = 6, int maxDepth = 14, int verify = 5, int maxNodes = 600, HeuristicWeights? weights = null,
-    int rolloutSeeds = 0, int rolloutTurns = 2) : ICombatBot
+    int rolloutSeeds = 0, int rolloutTurns = 2, Func<CombatSession, double>? value = null, int valueSeeds = 3) : ICombatBot
 {
+    /// <summary>
+    /// Value-based verification: each candidate line is ended (after Reseed, so the enemy turn and next draw are not the
+    /// real future), and the start of the next player turn is scored by <paramref name="value"/> (all candidates compared at
+    /// the same phase). Potion use costs Learning.Reward.PotionCost.
+    /// </summary>
+    public BeamBot WithValue(Func<CombatSession, double> v, int seeds = 3) => new(width, maxDepth, verify, maxNodes, weights, 0, rolloutTurns, v, seeds);
     readonly HeuristicWeights _w = weights ?? new HeuristicWeights();
     readonly Random _rng = new(12345);
-    public string Name => verify <= 0 ? $"greedy{width}" : rolloutSeeds > 0 ? $"beam{width}v{verify}r{rolloutSeeds}x{rolloutTurns}" : $"beam{width}v{verify}";
+    public string Name => value != null ? $"vbeam{width}v{verify}s{valueSeeds}" : verify <= 0 ? $"greedy{width}" : rolloutSeeds > 0 ? $"beam{width}v{verify}r{rolloutSeeds}x{rolloutTurns}" : $"beam{width}v{verify}";
     public long NodesExpanded { get; private set; }
 
     sealed record Line(CombatSnapshot Snap, double Quick, bool CanStop, bool Terminal);
@@ -119,6 +125,30 @@ public sealed class BeamBot(int width = 6, int maxDepth = 14, int verify = 5, in
         if (candidates.Count == 0) // only losing terminal lines (shouldn't happen: ending the turn is always possible)
             return await ContinueFrom(live, stops.OrderByDescending(l => l.Quick).First().Snap, endTurn: false);
         if (verify <= 0) return await ContinueFrom(live, candidates[0].Snap, endTurn: true);
+
+        if (value != null)
+        {
+            CombatSnapshot? bestLine = null;
+            double bestAvg = double.NegativeInfinity;
+            ulong seedBase = (ulong)(s.StepCount * 7919 + 3);
+            double potionCost = Learning.Reward.PotionCost(s.RoomType);
+            foreach (var c in candidates)
+            {
+                double sum = 0;
+                for (int k = 0; k < valueSeeds; k++)
+                {
+                    var r = await CombatSession.Restore(c.Snap);
+                    await r.Step(new Reseed(seedBase + (ulong)k));
+                    int potsBefore = r.Player.Potions.Count();
+                    await r.Step(new EndTurn());
+                    double v = r.IsOver ? Learning.Reward.Terminal(r) : value(r);
+                    sum += v - potionCost * Math.Max(0, rootPotions - potsBefore);
+                }
+                double avg = sum / valueSeeds;
+                if (avg > bestAvg) { bestAvg = avg; bestLine = c.Snap; }
+            }
+            return await ContinueFrom(CombatSession.Live!, bestLine!, endTurn: true);
+        }
 
         if (rolloutSeeds > 0)
         {

@@ -79,6 +79,42 @@ public sealed class RunSession
         if (ReferenceEquals(_live, this)) _live = null;
     }
 
+    bool _resumed;
+
+    /// <summary>Called before each map move with a serialized checkpoint of the run (between rooms).</summary>
+    public Action<RunSession, byte[]>? CheckpointSink;
+
+    static readonly System.Reflection.MethodInfo InitSavedRun =
+        typeof(RunManager).GetMethod("InitializeSavedRun", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+    /// <summary>
+    /// Resume a run from a checkpoint written by <see cref="CheckpointSink"/>. With <paramref name="reseed"/>, every run RNG
+    /// stream is re-randomized (exploration: a different future from the same position).
+    /// </summary>
+    public static async Task<RunSession> FromCheckpoint(byte[] checkpoint, IRunPolicy policy, ulong? reseed = null)
+    {
+        _live?.Dispose();
+        CombatSession.ResetGlobals();
+        GameShim.RunWon = false;
+        var save = CombatSession.DeserializeRun(checkpoint);
+        var run = RunState.FromSerializable(save);
+        LocalContext.NetId = 1;
+        GameShim.SkipNewRunInit = true;
+        try { RunManager.Instance.SetUpTest(run, new NetSingleplayerGameService()); }
+        finally { GameShim.SkipNewRunInit = false; }
+        InitSavedRun.Invoke(RunManager.Instance, [save]);
+        if (reseed is { } seed)
+            foreach (var t in Enum.GetValues<MegaCrit.Sts2.Core.Entities.Rngs.RunRngType>())
+                run.Rng.MockRng(t, unchecked(seed * 0x9E3779B97F4A7C15UL + (ulong)t * 0xD1B54A32D192ED03UL + 7));
+        var rs = new RunSession(run, policy) { _resumed = true };
+        rs._selectorScope = CardSelectCmd.UseSelector(rs._selector);
+        _live = rs;
+        rs._selector.RewardChooser = (o, a) => policy.ChooseCardReward(rs, o, a);
+        RewardsSet.testSelector = rs.HandleRewards;
+        await RunManager.Instance.GenerateMap();
+        return rs;
+    }
+
     public static RunSession Create(string character, int ascension, string seed, IRunPolicy policy)
     {
         _live?.Dispose();
@@ -110,9 +146,13 @@ public sealed class RunSession
         string? error = null;
         try
         {
-            await RunManager.Instance.FinalizeStartingRelics();
-            RunManager.Instance.Launch();
-            await RunManager.Instance.EnterAct(0, doTransition: false);
+            if (_resumed) RunManager.Instance.Launch();
+            else
+            {
+                await RunManager.Instance.FinalizeStartingRelics();
+                RunManager.Instance.Launch();
+                await RunManager.Instance.EnterAct(0, doTransition: false);
+            }
             for (int step = 0; step < MaxSteps; step++)
             {
                 await Settle();
@@ -347,6 +387,7 @@ public sealed class RunSession
         var cur = Run.CurrentMapPoint;
         IReadOnlyList<MapPoint> options = cur == null ? [Run.Map.StartingMapPoint] : cur.Children.OrderBy(c => c.coord.col).ToList();
         if (options.Count == 0) throw new InvalidOperationException($"no map options at {cur?.coord} (room {Run.CurrentRoom?.GetType().Name})");
+        if (CheckpointSink != null) CheckpointSink(this, CombatSession.SerializeRun(RunManager.Instance.ToSave(null)));
         var next = Policy.ChooseMapPoint(this, options);
         Log($"F{Run.TotalFloor + 1} -> {next.PointType} {next.coord}");
         if (SnapshotCombats && next.PointType is MapPointType.Monster or MapPointType.Elite or MapPointType.Boss)
