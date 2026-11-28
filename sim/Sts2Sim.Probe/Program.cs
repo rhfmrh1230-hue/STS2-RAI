@@ -140,11 +140,22 @@ static class Modes
         int limit = EnvInt("PROBE_LIMIT", int.MaxValue);
         if (Environment.GetEnvironmentVariable("PROBE_SPLIT") is { } wantSplit) fights = fights.Where(f => SplitOf(f.Scenario.Name) == wantSplit).ToList();
         if (Environment.GetEnvironmentVariable("PROBE_HARD") == "1") fights = fights.Where(f => f.RoomType.ToLowerInvariant() is "elite" or "boss").ToList();
+        if (Environment.GetEnvironmentVariable("PROBE_LIST") is { Length: > 0 } listFile)
+        {
+            var want = File.ReadAllLines(listFile).Select(l => l.Trim()).Where(l => l.Length > 0).ToHashSet();
+            fights = fights.Where(f => want.Contains(f.Scenario.Name)).ToList();
+        }
         int benchReps = EnvInt("PROBE_REPS", 1);
         // repeat each fight with different shuffles (seed suffix) to reduce evaluation noise
         fights = fights.SelectMany(f => Enumerable.Range(0, benchReps).Select(r => r == 0 ? f : f with { Scenario = f.Scenario with { Name = f.Scenario.Name + "#r" + r, Seed = f.Scenario.Seed + "#r" + r } })).ToList();
-        var mine = fights.Where((_, i) => i % shard[1] == shard[0]).Take(limit).ToList();
-        Console.Error.WriteLine($"[bots] {fights.Count} fights (build {build}), shard {shard[0]}/{shard[1]} -> {mine.Count}");
+        // PROBE_QUEUE=dir: dynamic work queue shared by all processes (claim a fight by creating dir/<index>; heavy fights
+        // first so no core idles at the tail). Otherwise static sharding by index.
+        string? queue = Environment.GetEnvironmentVariable("PROBE_QUEUE");
+        var mine = queue != null
+            ? fights.Select((f, i) => (f, i)).OrderByDescending(x => x.f.Act * 10 + (x.f.RoomType == "Boss" ? 5 : x.f.RoomType == "Elite" ? 3 : 0) + x.f.Scenario.Loadout.Deck.Count / 10.0)
+                .Where(x => TryClaim(queue, x.i)).Select(x => x.f).Take(limit)
+            : fights.Where((_, i) => i % shard[1] == shard[0]).Take(limit).ToList();
+        Console.Error.WriteLine($"[bots] {fights.Count} fights (build {build}), {(queue != null ? "queue " + queue : $"shard {shard[0]}/{shard[1]}")}");
         var botNames = (Environment.GetEnvironmentVariable("BOTS") ?? "random,greedy,beam").Split(',');
         foreach (var f in mine)
             foreach (var bn in botNames)
@@ -391,6 +402,14 @@ static class Modes
         return 0;
     }
 
+    /// <summary>Atomically claim work item <paramref name="i"/> in a queue directory shared by several processes.</summary>
+    static bool TryClaim(string dir, int i)
+    {
+        Directory.CreateDirectory(dir);
+        try { using var _ = new FileStream(Path.Combine(dir, i.ToString()), FileMode.CreateNew); return true; }
+        catch (IOException) { return false; }
+    }
+
     static ICombatBot MakeBot(string name) => name switch
     {
         "rollout" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2),
@@ -404,6 +423,10 @@ static class Modes
         "oracle" => new OracleBot(),
         "oracle10" => new OracleBot(frontier: 10, linesPerNode: 6),
         "oracle16" => new OracleBot(frontier: 16, linesPerNode: 6),
+        "oraclef" => new OracleBot(threatTurns: 3),
+        "oracle10f" => new OracleBot(frontier: 10, linesPerNode: 6, threatTurns: 3),
+        "oracle10v" => new OracleBot(frontier: 10, linesPerNode: 6, value: ValueFn()),
+        "oracle10fv" => new OracleBot(frontier: 10, linesPerNode: 6, threatTurns: 3, value: ValueFn(), threatWeight: 0.3),
         "oraclen" => new OracleBot(policy: NetModel(), netLines: 4),
         "oracle10n" => new OracleBot(frontier: 10, linesPerNode: 6, policy: NetModel(), netLines: 6),
         "rolldj8" => new BeamBot(width: 8, weights: new HeuristicWeights(JunkCard: 3), rolloutSeeds: 8, rolloutTurns: 2) { Diverse = true },

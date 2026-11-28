@@ -10,13 +10,36 @@ namespace Sts2Sim.Bots;
 /// minus a potion cost) is executed turn by turn. Plans are recomputed only if the live state leaves the plan.
 /// </summary>
 public sealed class OracleBot(int frontier = 6, int linesPerNode = 5, int innerWidth = 5, int innerNodes = 300, int maxTurns = 40,
-    HeuristicWeights? weights = null, Learning.OnnxModel? policy = null, int netLines = 0, double temperature = 1.0) : ICombatBot
+    HeuristicWeights? weights = null, Learning.OnnxModel? policy = null, int netLines = 0, double temperature = 1.0,
+    int threatTurns = 0, double threatWeight = 0.5, double threatDecay = 0.7, Func<CombatSession, double>? value = null, double valueScale = 60) : ICombatBot
 {
     readonly Random _rng = new(4242);
     // potions are worth a fixed amount of HP wherever they are used: drink one only if it saves more HP than that
     readonly HeuristicWeights _w = weights ?? new HeuristicWeights(JunkCard: 3, PotionCost: 8, FlatPotionCost: true);
     CombatSnapshot? _plan;
-    public string Name => $"oracle{frontier}x{linesPerNode}{(netLines > 0 ? $"n{netLines}" : "")}";
+    public string Name => $"oracle{frontier}x{linesPerNode}{(netLines > 0 ? $"n{netLines}" : "")}{(threatTurns > 0 ? $"f{threatTurns}" : "")}{(value != null ? "v" : "")}";
+
+    /// <summary>
+    /// Enemy pattern look-ahead: with the real future fixed, let the next <paramref name="turns"/> enemy turns play out while
+    /// the player does nothing and add up the attacks the enemies actually announce (discounted). States where the enemies
+    /// about to hit hard are dead or crippled score better; turns with no incoming attack leave room to set up.
+    /// </summary>
+    async Task<double> FutureThreat(CombatSnapshot snap, int turns)
+    {
+        var r = await CombatSession.Restore(snap);
+        double total = 0, f = 1;
+        for (int t = 0; t < turns && !r.IsOver; t++, f *= threatDecay)
+        {
+            if (r.State != null)
+                foreach (var e in r.State.Enemies.Where(e => e.IsAlive && e.Monster != null))
+                    foreach (var intent in e.Monster!.NextMove.Intents)
+                        if (intent is MegaCrit.Sts2.Core.MonsterMoves.Intents.AttackIntent atk) total += f * atk.GetTotalDamage([r.Player.Creature], e);
+            for (int g = 0; g < 10 && !r.IsOver && r.Decision != DecisionKind.Play; g++) await r.Step(r.LegalActions()[0]);
+            if (r.IsOver) break;
+            await r.Step(new EndTurn());
+        }
+        return total;
+    }
     public long Nodes { get; private set; }
 
     sealed record Node(CombatSnapshot Snap, double Score, int Hp = 0, int EnemyHp = 0);
@@ -79,8 +102,14 @@ public sealed class OracleBot(int frontier = 6, int linesPerNode = 5, int innerW
                         continue;
                     }
                     if (!seen.Add(r.StateKey())) continue;
-                    var n = new Node(r.Snapshot, Heuristic.AfterEnemyTurn(r, rootPotions, _w), r.Player.Creature.CurrentHp,
-                        r.State?.Enemies.Where(e => e.IsAlive).Sum(e => e.CurrentHp + e.Block) ?? 0);
+                    // frontier score: learned value of this next-turn-start state (win prob + HP) if available, else the heuristic
+                    double score = value != null
+                        ? valueScale * value(r) - _w.PotionCost * Math.Max(0, rootPotions - r.Player.Potions.Count())
+                        : Heuristic.AfterEnemyTurn(r, rootPotions, _w);
+                    int hpNow = r.Player.Creature.CurrentHp, enemyHp = r.State?.Enemies.Where(e => e.IsAlive).Sum(e => e.CurrentHp + e.Block) ?? 0;
+                    var snapNow = r.Snapshot;
+                    if (threatTurns > 0) score -= threatWeight * await FutureThreat(snapNow, threatTurns);
+                    var n = new Node(snapNow, score, hpNow, enemyHp);
                     next.Add(n);
                     if (bestAlive == null || n.Score > bestAlive.Score) bestAlive = n;
                 }
