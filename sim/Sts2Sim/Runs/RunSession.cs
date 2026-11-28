@@ -85,6 +85,18 @@ public sealed class RunSession
     /// <summary>Called before each map move with a serialized checkpoint of the run (between rooms).</summary>
     public Action<RunSession, byte[]>? CheckpointSink;
 
+    /// <summary>Called right before walking into a boss room (deck snapshots for deck-power analysis).</summary>
+    public Action<RunSession>? BossSink;
+
+    /// <summary>One JSON line describing the current loadout (deck, relics, max HP) for <see cref="Bots.DeckPower"/>.</summary>
+    public string LoadoutJson(string runId) => System.Text.Json.JsonSerializer.Serialize(new
+    {
+        run = runId, character = Player.Character.Id.Entry, asc = Run.AscensionLevel, floor = Run.TotalFloor, act = Run.CurrentActIndex + 1,
+        maxHp = Player.Creature.MaxHp,
+        deck = Player.Deck.Cards.Select(c => new { id = c.Id.Entry, up = c.CurrentUpgradeLevel }).ToList(),
+        relics = Player.Relics.Select(r => r.Id.Entry).ToList(),
+    });
+
     static readonly System.Reflection.MethodInfo InitSavedRun =
         typeof(RunManager).GetMethod("InitializeSavedRun", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
 
@@ -391,6 +403,7 @@ public sealed class RunSession
         if (CheckpointSink != null) CheckpointSink(this, CombatSession.SerializeRun(RunManager.Instance.ToSave(null)));
         var next = Policy.ChooseMapPoint(this, options);
         Log($"F{Run.TotalFloor + 1} -> {next.PointType} {next.coord}");
+        if (next.PointType == MapPointType.Boss) BossSink?.Invoke(this);
         if (SnapshotCombats && next.PointType is MapPointType.Monster or MapPointType.Elite or MapPointType.Boss)
             await EnterCombatPoint(next);
         else

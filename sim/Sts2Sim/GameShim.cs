@@ -30,6 +30,11 @@ public static class GameShim
         h.Patch(AccessTools.Method(asm.GetType("MegaCrit.Sts2.Core.Runs.RunManager", true), "InitializeNewRun"), prefix: P(nameof(NewRunInitPrefix)));
 
         h.Patch(AccessTools.Method(asm.GetType("MegaCrit.Sts2.Core.Runs.RunManager", true), "WinRun"), prefix: P(nameof(WinRunPrefix)));
+        // NetCombatCardDb only drops its pile subscriptions when a combat ends; sessions abandoned mid-combat (every search
+        // restore) would otherwise keep every earlier combat's piles, cards and players alive (~100 MB per deck-power run).
+        var cardDb = asm.GetType("MegaCrit.Sts2.Core.GameActions.Multiplayer.NetCombatCardDb", true)!;
+        _cardDbEnd = AccessTools.Method(cardDb, "OnCombatEnded");
+        h.Patch(AccessTools.Method(cardDb, "StartCombat"), prefix: P(nameof(CardDbStartPrefix)));
 
         // Speech bubbles: pure VFX, returns a node (null = none shown).
         h.Patch(AccessTools.Method(asm.GetType("MegaCrit.Sts2.Core.Commands.TalkCmd", true), "Play"), prefix: P(nameof(NullObjectPrefix)));
@@ -71,6 +76,9 @@ public static class GameShim
     }
 
     static HarmonyMethod P(string name) => new(typeof(GameShim).GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic));
+
+    static System.Reflection.MethodInfo? _cardDbEnd;
+    static void CardDbStartPrefix(object __instance) => _cardDbEnd?.Invoke(__instance, [null]);
 
     static bool SkipPrefix() => false;
     static bool WinRunPrefix() { RunWon = true; return true; }

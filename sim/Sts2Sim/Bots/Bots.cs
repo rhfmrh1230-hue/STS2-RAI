@@ -255,3 +255,15 @@ public sealed class RoomAdaptiveBot(ICombatBot hallway, ICombatBot hard) : IComb
     public Task<CombatSession> PlayTurn(CombatSession s) =>
         (s.RoomType is MegaCrit.Sts2.Core.Rooms.RoomType.Elite or MegaCrit.Sts2.Core.Rooms.RoomType.Boss ? hard : hallway).PlayTurn(s);
 }
+
+/// <summary>Three tiers by room: hallway fights, elites, bosses (e.g. a much deeper search only where it matters most).</summary>
+public sealed class TieredBot(ICombatBot hallway, ICombatBot elite, ICombatBot boss) : ICombatBot
+{
+    public string Name => $"tiered({hallway.Name}|{elite.Name}|{boss.Name})";
+    public Task<CombatSession> PlayTurn(CombatSession s) => s.RoomType switch
+    {
+        MegaCrit.Sts2.Core.Rooms.RoomType.Boss => boss.PlayTurn(s),
+        MegaCrit.Sts2.Core.Rooms.RoomType.Elite => elite.PlayTurn(s),
+        _ => hallway.PlayTurn(s),
+    };
+}

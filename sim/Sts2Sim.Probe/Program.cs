@@ -285,13 +285,45 @@ static class Modes
     /// <summary>Deck power curves for history loadouts. Env: PROBE_SCENARIO (name filter), DP_TURNS, DP_SHUFFLES.</summary>
     public static async Task<int> DeckPowerProbe()
     {
+        if (Environment.GetEnvironmentVariable("DP_FILE") is { Length: > 0 } dpFile) return await DeckPowerFile(dpFile);
         var all = RunHistoryScenarios.AllFights(RunHistoryScenarios.FindHistoryFiles(Environment.GetEnvironmentVariable("PROBE_HISTORY")), out _);
         string? only = Environment.GetEnvironmentVariable("PROBE_SCENARIO");
-        foreach (var f in all.Where(f => only == null || f.Scenario.Name.Contains(only)))
+        var dpShard = (Environment.GetEnvironmentVariable("PROBE_SHARD") ?? "0/1").Split('/').Select(int.Parse).ToArray();
+        bool hard = Environment.GetEnvironmentVariable("PROBE_HARD") == "1";
+        foreach (var f in all.Where(f => (only == null || f.Scenario.Name.Contains(only)) && (!hard || f.RoomType.ToLowerInvariant() is "elite" or "boss")).Where((_, i) => i % dpShard[1] == dpShard[0]))
         {
             var sw = Stopwatch.StartNew();
             var r = await DeckPower.Measure(f.Scenario.Character, f.Scenario.Ascension, f.Scenario.Loadout, EnvInt("DP_TURNS", 8), EnvInt("DP_SHUFFLES", 4));
-            Console.WriteLine($"DP {f.Scenario.Name} deck {f.Scenario.Loadout.Deck.Count}: {r} ({sw.Elapsed.TotalSeconds:F1}s)");
+            Console.WriteLine($"DP {f.Scenario.Name} deck {f.Scenario.Loadout.Deck.Count}: {r} ({sw.Elapsed.TotalSeconds:F1}s) mem {GC.GetTotalMemory(true) / 1048576}MB ws {Environment.WorkingSet / 1048576}MB");
+        }
+        return 0;
+    }
+
+    /// <summary>Deck power of loadouts dumped as BOSSDECK lines (run mode with DECK_DUMP=1); sharded by PROBE_SHARD.</summary>
+    static async Task<int> DeckPowerFile(string path)
+    {
+        var shard = (Environment.GetEnvironmentVariable("PROBE_SHARD") ?? "0/1").Split('/').Select(int.Parse).ToArray();
+        var cards = ModelDb.AllCards.ToDictionary(c => c.Id.Entry, c => c.Id);
+        var relics = ModelDb.All.OfType<RelicModel>().GroupBy(r => r.Id.Entry).ToDictionary(g => g.Key, g => g.First().Id);
+        var lines = File.ReadLines(path).Where(l => l.StartsWith("BOSSDECK ")).Where((_, i) => i % shard[1] == shard[0]).ToList();
+        foreach (var line in lines)
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(line["BOSSDECK ".Length..]);
+            var j = doc.RootElement;
+            var deck = j.GetProperty("deck").EnumerateArray().Where(c => cards.ContainsKey(c.GetProperty("id").GetString()!))
+                .Select(c => new MegaCrit.Sts2.Core.Saves.Runs.SerializableCard { Id = cards[c.GetProperty("id").GetString()!], CurrentUpgradeLevel = c.GetProperty("up").GetInt32() }).ToList();
+            var rel = j.GetProperty("relics").EnumerateArray().Select(r => r.GetString()!).Where(relics.ContainsKey)
+                .Select(r => new MegaCrit.Sts2.Core.Saves.Runs.SerializableRelic { Id = relics[r] }).ToList();
+            int maxHp = j.GetProperty("maxHp").GetInt32();
+            var lo = new Loadout(deck, rel, [], 3, maxHp, maxHp);
+            string run = j.GetProperty("run").GetString()!, ch = j.GetProperty("character").GetString()!;
+            int floor = j.GetProperty("floor").GetInt32();
+            try
+            {
+                var r = await DeckPower.Measure(ch, j.GetProperty("asc").GetInt32(), lo, EnvInt("DP_TURNS", 8), EnvInt("DP_SHUFFLES", 4));
+                Console.WriteLine("DPRESULT " + System.Text.Json.JsonSerializer.Serialize(new { run, character = ch, floor, deck = deck.Count, dmg = r.Damage, blk = r.Block }));
+            }
+            catch (Exception e) { Console.Error.WriteLine($"[dp] {run}@{floor}: {e.GetType().Name} {e.Message.Split('\n')[0]}"); }
         }
         return 0;
     }
@@ -465,6 +497,7 @@ static class Modes
             rs.SnapshotCombats = Environment.GetEnvironmentVariable("RUN_SNAP") == "1" || combatName != "net";
             rs.NativeCombat = new Sts2Sim.Learning.NetBot(model);
             rs.Verbose = Environment.GetEnvironmentVariable("RUN_VERBOSE") == "1";
+            if (Environment.GetEnvironmentVariable("DECK_DUMP") == "1") { string rid = $"RUN{iter}_{gi}"; rs.BossSink = r => Console.WriteLine("BOSSDECK " + r.LoadoutJson(rid)); }
             if (Environment.GetEnvironmentVariable("RUN_GODMODE") == "1") // flow testing only: reach late acts
             {
                 rs.Player.Creature.SetMaxHpInternal(9999);
@@ -612,6 +645,8 @@ static class Modes
         string combatName = Environment.GetEnvironmentVariable("RUN_COMBAT") ?? "rollout";
         Console.Error.WriteLine($"[resume] {ch} A{h.Ascension} seed {h.Seed} act {act + 1} hp {lo.CurrentHp}/{lo.MaxHp} gold {gold} " +
             $"deck {lo.Deck.Count} relics [{string.Join(",", lo.Relics.Select(r => r.Id!.Entry))}] potions [{string.Join(",", lo.Potions.Select(x => x.Id!.Entry))}]");
+        var teachWriters = new List<StreamWriter>();
+        var sw0 = Stopwatch.StartNew();
         for (int i = 0; i < n; i++)
         {
             int gi = i * shard[1] + shard[0];
@@ -624,9 +659,43 @@ static class Modes
                 "rollj" => new BeamBot(weights: new HeuristicWeights(JunkCard: 3), rolloutSeeds: 4, rolloutTurns: 2),
                 "netroll" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2) { RolloutBot = new Sts2Sim.Learning.NetBot(NetModel()) },
                 "adaptive" => new RoomAdaptiveBot(new BeamBot(rolloutSeeds: 4, rolloutTurns: 2), new BeamBot(width: 8, rolloutSeeds: 8, rolloutTurns: 3)),
+                // bosses get a much deeper search: BOSS_W beam width/verify, BOSS_R rollout seeds, BOSS_T rollout turns
+                "bossdeep" => new TieredBot(new BeamBot(rolloutSeeds: 4, rolloutTurns: 2), new BeamBot(width: 8, rolloutSeeds: 8, rolloutTurns: 3),
+                    new BeamBot(width: EnvInt("BOSS_W", 12), verify: EnvInt("BOSS_W", 12), maxNodes: EnvInt("BOSS_NODES", 2000),
+                        rolloutSeeds: EnvInt("BOSS_R", 16), rolloutTurns: EnvInt("BOSS_T", 4))),
                 "beam" => new BeamBot(),
                 _ => new Sts2Sim.Learning.NetBot(model),
             };
+            // TEACH_OUT: record every (snapshot) combat's search decisions; the best fight against BEST_ENC (won first, then
+            // least enemy HP left) is also kept on its own with its pre-combat run, so it can be replayed or featurized
+            if (Environment.GetEnvironmentVariable("TEACH_OUT") is { Length: > 0 } tdir)
+            {
+                var dir = Directory.CreateDirectory(tdir).FullName;
+                var w = new StreamWriter(new System.IO.Compression.GZipStream(File.Create(Path.Combine(dir, $"resume_{gi}.jsonl.gz")), System.IO.Compression.CompressionLevel.Fastest));
+                teachWriters.Add(w);
+                var rec = new Sts2Sim.Learning.RecordingTeacherBot(combat, w, $"resume{gi}");
+                string bestEnc = Environment.GetEnvironmentVariable("BEST_ENC") ?? "TEST_SUBJECT_BOSS";
+                double bestScore = double.NegativeInfinity;
+                int fights = 0, target = gi;
+                rec.CombatEnded = e =>
+                {
+                    if (e.EncounterId != bestEnc) return;
+                    fights++;
+                    double score = e.Won ? 1e6 + e.HpEnd : -e.EnemyHpLeft;
+                    Console.Error.WriteLine($"[resume] target {target} {bestEnc} fight {fights}: won {e.Won} turns {e.Turns} enemy hp left {e.EnemyHpLeft}/{e.EnemyMaxHp} player hp {e.Hp0}->{e.HpEnd}");
+                    if (score <= bestScore) return;
+                    bestScore = score;
+                    var stem = Path.Combine(dir, $"best_{bestEnc}_t{target}");
+                    File.WriteAllLines(stem + ".jsonl", e.Lines);
+                    File.WriteAllBytes(stem + ".prerun.bin", e.Base.BaseRun);
+                    File.WriteAllText(stem + ".json", System.Text.Json.JsonSerializer.Serialize(new
+                    {
+                        encounter = e.EncounterId, e.Won, e.Turns, e.EnemyHpLeft, e.EnemyMaxHp, e.Hp0, e.HpEnd, decisions = e.Lines.Count,
+                        fight = fights, minutes = Math.Round(sw0.Elapsed.TotalMinutes, 1),
+                    }));
+                };
+                combat = rec;
+            }
             Sts2Sim.Runs.IRunPolicy policy = runModel != null
                 ? new Sts2Sim.Runs.NetRunPolicy(combat, runModel, temp, 7919 + gi)
                 : new Sts2Sim.Runs.SimpleRunPolicy(combat, gi);
@@ -689,6 +758,7 @@ static class Modes
             if (res.Won) foreach (var line in path) Console.WriteLine("   | " + line);
             else foreach (var line in path.TakeLast(15)) Console.WriteLine("   | " + line);
         }
+        foreach (var w in teachWriters) w.Dispose();
         return 0;
     }
 

@@ -85,6 +85,10 @@ public sealed class DataGen(string outPath) : IDisposable
 /// the turn is replayed from its start to encode every decision with its legal candidates. Works on restorable sessions
 /// (snapshot combats inside full runs). Each combat is written with its outcome when it ends.
 /// </summary>
+/// <summary>How a recorded combat ended. EnemyHpLeft is the enemies' total HP at the start of the last turn played.</summary>
+public sealed record CombatEndInfo(string EncounterId, MegaCrit.Sts2.Core.Rooms.RoomType RoomType, bool Won, int Turns, int EnemyHpLeft,
+    int EnemyMaxHp, int HpEnd, int Hp0, CombatSnapshot Base, IReadOnlyList<string> Lines);
+
 public sealed class RecordingTeacherBot(ICombatBot teacher, StreamWriter output, string tag) : ICombatBot
 {
     readonly List<string> _lines = [];
@@ -92,10 +96,27 @@ public sealed class RecordingTeacherBot(ICombatBot teacher, StreamWriter output,
     int _hp0, _combatNo;
     public string Name => "rec-" + teacher.Name;
     public int Decisions, Missing;
+    int _turns, _enemyHp, _enemyMaxHp;
+
+    /// <summary>Called when a combat ends, with its written lines and the pre-combat run (to replay the fight).</summary>
+    public Action<CombatEndInfo>? CombatEnded;
+
+    void TrackEnemies(CombatSession r)
+    {
+        if (r.State is not { } cs) return;
+        var en = cs.Enemies.Where(e => e.IsAlive).ToList();
+        _enemyHp = en.Sum(e => e.CurrentHp);
+        _enemyMaxHp = Math.Max(_enemyMaxHp, cs.Enemies.Sum(e => e.MaxHp));
+    }
 
     public async Task<CombatSession> PlayTurn(CombatSession s)
     {
-        if (!ReferenceEquals(s.Snapshot.BaseRun, _combatBase?.BaseRun)) { _combatBase = s.Snapshot; _lines.Clear(); _hp0 = s.Player.Creature.CurrentHp; }
+        if (!ReferenceEquals(s.Snapshot.BaseRun, _combatBase?.BaseRun))
+        {
+            _combatBase = s.Snapshot; _lines.Clear(); _hp0 = s.Player.Creature.CurrentHp; _turns = 0; _enemyMaxHp = 0;
+            TrackEnemies(s);
+        }
+        _turns++;
         var turnStart = s.Snapshot;
         int k0 = turnStart.Actions.Count;
         var after = await teacher.PlayTurn(s);
@@ -123,13 +144,16 @@ public sealed class RecordingTeacherBot(ICombatBot teacher, StreamWriter output,
             }
             await r.Step(a);
         }
+        if (!r.IsOver) TrackEnemies(r);
         if (r.IsOver)
         {
             bool won = r.Won;
             int hpEnd = won ? r.Player.Creature.CurrentHp : 0;
             var head = $"{{\"cid\":{JsonSerializer.Serialize($"{tag}.{_combatNo++}")},\"split\":\"train\",\"won\":{(won ? 1 : 0)},\"hp0\":{_hp0},\"hpEnd\":{hpEnd},\"maxHp\":{r.Player.Creature.MaxHp},\"n\":{_lines.Count},";
-            for (int i = 0; i < _lines.Count; i++) output.WriteLine(head + $"\"t\":{i}," + _lines[i] + "}");
+            var written = _lines.Select((l, i) => head + $"\"t\":{i}," + l + "}").ToList();
+            foreach (var l in written) output.WriteLine(l);
             output.Flush();
+            CombatEnded?.Invoke(new CombatEndInfo(_combatBase!.EncounterId, r.RoomType, won, _turns, won ? 0 : _enemyHp, _enemyMaxHp, hpEnd, _hp0, _combatBase, written));
             Decisions += _lines.Count;
             _lines.Clear();
             _combatBase = null;
