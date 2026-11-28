@@ -13,6 +13,10 @@ def kinds_of(path):
     return np.array([json.loads(l).get("kind", "card") for l in gzip.open(path, "rt")])
 
 
+def asc_of(path):
+    return np.array([json.loads(l).get("asc", 0) for l in gzip.open(path, "rt")])
+
+
 def evaluate(net, d, kinds, dev):
     net.eval(); out = {}
     preds = []
@@ -35,12 +39,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--train", required=True); ap.add_argument("--test", required=True); ap.add_argument("--vocab", required=True)
     ap.add_argument("--init", required=True); ap.add_argument("--out", required=True)
+    ap.add_argument("--hi_w", type=float, default=1.0, help="loss weight of decisions from ascension >= 8 runs")
     ap.add_argument("--epochs", type=int, default=12); ap.add_argument("--lr", type=float, default=3e-4); ap.add_argument("--bs", type=int, default=256)
     a = ap.parse_args()
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     net = RunNet(json.load(open(a.vocab))).to(dev); load_grown(net, torch.load(a.init, map_location=dev))
     tr, te = load([a.train]), load([a.test])
     ktr, kte = kinds_of(a.train), kinds_of(a.test)
+    wtr = np.where(asc_of(a.train) >= 8, a.hi_w, 1.0).astype(np.float32)
+    hi_te = asc_of(a.test) >= 8
     print(json.dumps({"train": len(tr["a"]), "test": len(te["a"]), "before": evaluate(net, te, kte, dev)}), flush=True)
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=0.05)
     rng = np.random.default_rng(0); best, best_state = -1.0, None
@@ -49,9 +56,11 @@ def main():
         for i in range(0, len(perm), a.bs):
             idx = np.sort(perm[i:i + a.bs])
             logits, _ = net(*batch(tr, idx, dev))
-            loss = F.cross_entropy(logits, torch.from_numpy(tr["a"][idx]).to(dev))
+            wt = torch.from_numpy(wtr[idx]).to(dev)
+            loss = (F.cross_entropy(logits, torch.from_numpy(tr["a"][idx]).to(dev), reduction="none") * wt).sum() / wt.sum()
             opt.zero_grad(set_to_none=True); loss.backward(); torch.nn.utils.clip_grad_norm_(net.parameters(), 0.5); opt.step()
         ev = evaluate(net, te, kte, dev)
+        ev["all_A8+"] = evaluate(net, {k: v[hi_te] for k, v in te.items() if hasattr(v, "__len__") and len(v) == len(hi_te)}, kte[hi_te], dev)["all"] if hi_te.any() else None
         print(json.dumps({"epoch": ep + 1, **ev}), flush=True)
         if ev["all"]["acc"] > best: best, best_state = ev["all"]["acc"], {k: v.detach().clone() for k, v in net.state_dict().items()}
     net.load_state_dict(best_state); torch.save(net.state_dict(), a.out)

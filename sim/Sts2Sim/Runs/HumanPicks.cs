@@ -92,6 +92,19 @@ public static class HumanPicks
                     foreach (var o in opts) RunFeatures.AddCand(x, RunFeatures.RestTok(o));
                     Emit(x, opts.IndexOf(st.RestSiteChoices[0]), floor, "rest");
                 }
+                // smith: which upgradable card the human upgraded (same candidates/features as NetRunPolicy.ChooseCards)
+                if (kinds.Contains("upgrade") && st.RestSiteChoices.Contains("SMITH") && st.UpgradedCards.Count == 1)
+                {
+                    var opts = lo.Deck.Select(c => (c, m: c.Id is { } cid ? ModelDb.GetByIdOrNull<CardModel>(cid) : null))
+                        .Where(t => t.m != null && t.c.CurrentUpgradeLevel < t.m.MaxUpgradeLevel).ToList();
+                    int pick = opts.FindIndex(t => t.c.Id == st.UpgradedCards[0]);
+                    if (pick >= 0 && opts.Count > 1 && opts.Count <= RunFeatures.Cands)
+                    {
+                        var x = State(h, p.Character.Entry, lo, st, act, actFloor, floor, bossCtx, RunDecision.DeckSelect, lo.CurrentHp, 1, 1);
+                        foreach (var (c, m) in opts) RunFeatures.AddCand(x, RunFeatures.CardTok(c.Id!.Entry), c.CurrentUpgradeLevel, (int)m!.Type / 5f);
+                        Emit(x, pick, floor, "upgrade");
+                    }
+                }
                 // ancients (Neow and act-start ancients): offered relics, the one taken
                 if (kinds.Contains("ancient") && st.AncientChoices.Count > 1 && st.AncientChoices.Any(c => c.WasChosen))
                 {
@@ -131,7 +144,7 @@ public static class HumanPicks
     }
 
     static RunFeatures.Sample State(RunHistory h, string character, Loadout lo, PlayerMapPointHistoryEntry st, int act, int actFloor, int floor, List<string> bosses,
-        RunDecision kind = RunDecision.CardReward, int? hpOverride = null)
+        RunDecision kind = RunDecision.CardReward, int? hpOverride = null, int promptMin = 0, int promptMax = 0)
     {
         var x = new RunFeatures.Sample();
         var cards = lo.Deck.Select(c => (c, m: c.Id is { } id ? ModelDb.GetByIdOrNull<CardModel>(id) : null)).ToList();
@@ -141,7 +154,7 @@ public static class HumanPicks
             hp / 100.0, maxHp / 100.0, hp / (double)maxHp, st.CurrentGold / 300.0,
             act / 3.0, floor / 50.0, actFloor / 17.0, h.Ascension / 10.0,
             cards.Count / 40.0, lo.Potions.Count / 5.0, lo.MaxPotionSlots / 5.0, lo.Relics.Count / 20.0,
-            0, 0, cards.Count(k => k.c.CurrentUpgradeLevel > 0) / 20.0,
+            promptMin / 5.0, promptMax / 5.0, cards.Count(k => k.c.CurrentUpgradeLevel > 0) / 20.0,
             cards.Count(k => k.m?.Type == CardType.Attack) / 20.0, cards.Count(k => k.m?.Type == CardType.Skill) / 20.0,
             cards.Count(k => k.m?.Type == CardType.Power) / 10.0,
         ];
