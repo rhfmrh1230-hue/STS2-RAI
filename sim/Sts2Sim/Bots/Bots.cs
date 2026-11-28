@@ -76,15 +76,38 @@ public sealed class BeamBot(int width = 6, int maxDepth = 14, int verify = 5, in
     public BeamBot WithValue(Func<CombatSession, double> v, int seeds = 3) => new(width, maxDepth, verify, maxNodes, weights, 0, rolloutTurns, v, seeds);
     readonly HeuristicWeights _w = weights ?? new HeuristicWeights();
     readonly Random _rng = new(12345);
-    public string Name => value != null ? $"vbeam{width}v{verify}s{valueSeeds}" : verify <= 0 ? $"greedy{width}" : rolloutSeeds > 0 ? $"beam{width}v{verify}r{rolloutSeeds}x{rolloutTurns}" : $"beam{width}v{verify}";
+    /// <summary>Policy for rollout turns (e.g. the combat net); default = power-weighted random play.</summary>
+    public ICombatBot? RolloutBot { get; init; }
+    public string Name => value != null ? $"vbeam{width}v{verify}s{valueSeeds}" : verify <= 0 ? $"greedy{width}" : rolloutSeeds > 0 ? $"beam{width}v{verify}r{rolloutSeeds}x{rolloutTurns}{(RolloutBot != null ? "n" : "")}{(Diverse ? "d" : "")}{(_w.JunkCard != 0 ? "j" : "")}" : $"beam{width}v{verify}";
     public long NodesExpanded { get; private set; }
 
-    sealed record Line(CombatSnapshot Snap, double Quick, bool CanStop, bool Terminal);
+    sealed record Line(CombatSnapshot Snap, double Quick, bool CanStop, bool Terminal, (int, int, int, int) Sig = default);
+
+    /// <summary>Verify distinct outcomes, not reorderings of one line; always include the most defensive line.</summary>
+    public bool Diverse { get; init; }
+
+    static List<Line> PickDiverse(List<Line> stops, int k)
+    {
+        var distinct = stops.GroupBy(l => l.Sig).Select(g => g.OrderByDescending(l => l.Quick).First()).ToList();
+        var pick = distinct.OrderByDescending(l => l.Quick).Take(Math.Max(1, k - 1)).ToList();
+        var guard = distinct.OrderByDescending(l => l.Sig.Item2).ThenByDescending(l => l.Quick).FirstOrDefault();
+        if (guard != null && !pick.Contains(guard)) pick.Add(guard);
+        else if (distinct.Count > pick.Count) pick.Add(distinct.OrderByDescending(l => l.Quick).Skip(pick.Count).First());
+        return pick;
+    }
+
+    static (int, int, int, int) Signature(CombatSession s)
+    {
+        var me = s.Player.Creature;
+        int enemyHp = 0, enemyBlock = 0;
+        if (s.State != null) foreach (var e in s.State.Enemies.Where(e => e.IsAlive)) { enemyHp += e.CurrentHp; enemyBlock += e.Block; }
+        return (me.CurrentHp, me.Block, enemyHp * 1000 + enemyBlock, (s.Player.PlayerCombatState?.Hand.Cards.Count ?? 0) * 100 + s.Player.Potions.Count());
+    }
 
     public async Task<CombatSession> PlayTurn(CombatSession s)
     {
         int rootPotions = s.Player.Potions.Count();
-        var root = new Line(s.Snapshot, Heuristic.BeforeEndTurn(s, rootPotions, _w), s.Decision == DecisionKind.Play, false);
+        var root = new Line(s.Snapshot, Heuristic.BeforeEndTurn(s, rootPotions, _w), s.Decision == DecisionKind.Play, false, Diverse ? Signature(s) : default);
         var stops = new List<Line>();
         if (root.CanStop) stops.Add(root);
         var seen = new HashSet<int> { s.StateKey() };
@@ -106,7 +129,7 @@ public sealed class BeamBot(int width = 6, int maxDepth = 14, int verify = 5, in
                     await live.Step(a);
                     if (!seen.Add(live.StateKey())) continue;
                     var q = Heuristic.BeforeEndTurn(live, rootPotions, _w);
-                    var line = new Line(live.Snapshot, q, live.Decision == DecisionKind.Play || live.IsOver, live.IsOver);
+                    var line = new Line(live.Snapshot, q, live.Decision == DecisionKind.Play || live.IsOver, live.IsOver, Diverse ? Signature(live) : default);
                     if (line.CanStop) stops.Add(line);
                     if (!live.IsOver) next.Add(line);
                 }
@@ -121,7 +144,8 @@ public sealed class BeamBot(int width = 6, int maxDepth = 14, int verify = 5, in
         var won = stops.Where(l => l.Terminal && l.Quick > 0).OrderByDescending(l => l.Quick).FirstOrDefault();
         if (won != null) return await ContinueFrom(live, won.Snap, endTurn: false);
 
-        var candidates = stops.Where(l => !l.Terminal).OrderByDescending(l => l.Quick).Take(Math.Max(1, verify)).ToList();
+        var candidates = Diverse ? PickDiverse(stops.Where(l => !l.Terminal).ToList(), Math.Max(1, verify))
+            : stops.Where(l => !l.Terminal).OrderByDescending(l => l.Quick).Take(Math.Max(1, verify)).ToList();
         if (candidates.Count == 0) // only losing terminal lines (shouldn't happen: ending the turn is always possible)
             return await ContinueFrom(live, stops.OrderByDescending(l => l.Quick).First().Snap, endTurn: false);
         if (verify <= 0) return await ContinueFrom(live, candidates[0].Snap, endTurn: true);
@@ -166,7 +190,9 @@ public sealed class BeamBot(int width = 6, int maxDepth = 14, int verify = 5, in
                     var r = await CombatSession.Restore(c.Snap);
                     await r.Step(new Reseed(seedBase + (ulong)k));
                     await r.Step(new EndTurn());
-                    for (int t = 0; t < rolloutTurns && !r.IsOver; t++) await RolloutPolicy.PlayTurn(r, _rng);
+                    for (int t = 0; t < rolloutTurns && !r.IsOver; t++)
+                        if (RolloutBot != null) r = await RolloutBot.PlayTurn(r);
+                        else await RolloutPolicy.PlayTurn(r, _rng);
                     sum += Heuristic.AfterEnemyTurn(r, rootPotions, _w);
                 }
                 double avg = sum / rolloutSeeds;

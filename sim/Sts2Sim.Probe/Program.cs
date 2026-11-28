@@ -24,11 +24,13 @@ return HeadlessLoop.Run(async () =>
         "gen" => await Modes.Gen(),
         "vocab" => Modes.WriteVocab(),
         "humanpicks" => Modes.HumanPicks(),
+        "deckpower" => await Modes.DeckPowerProbe(),
         "featurize" => Modes.Featurize(),
         "selfplay" => await Modes.SelfPlayMode(),
         "xit" => await Modes.XitMode(),
         "run" => await Modes.RunMode(),
         "explore" => await Modes.Explore(),
+        "resume" => await Modes.Resume(),
         var m => throw new ArgumentException($"unknown PROBE_MODE {m}"),
     };
 });
@@ -150,6 +152,12 @@ static class Modes
                     "beam" => new BeamBot(),
                     "beamwide" => new BeamBot(width: 12, verify: 8, maxNodes: 1500),
                     "rollout" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2),
+                "netrollfull" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 40) { RolloutBot = new Sts2Sim.Learning.NetBot(NetModel()) },
+                "rolld" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2) { Diverse = true },
+                "rolldj" => new BeamBot(weights: new HeuristicWeights(JunkCard: 3), rolloutSeeds: 4, rolloutTurns: 2) { Diverse = true },
+                "rollj" => new BeamBot(weights: new HeuristicWeights(JunkCard: 3), rolloutSeeds: 4, rolloutTurns: 2),
+                "netroll" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2) { RolloutBot = new Sts2Sim.Learning.NetBot(NetModel()) },
+                "netroll3" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 3) { RolloutBot = new Sts2Sim.Learning.NetBot(NetModel()) },
                 "adaptive" => new RoomAdaptiveBot(new BeamBot(rolloutSeeds: 4, rolloutTurns: 2), new BeamBot(width: 8, rolloutSeeds: 8, rolloutTurns: 3)),
                     "vbeam" => new BeamBot().WithValue(ValueFn()),
                     "vbeamwide" => new BeamBot(width: 8, verify: 8, maxNodes: 900).WithValue(ValueFn(), 3),
@@ -274,6 +282,20 @@ static class Modes
         return 0;
     }
 
+    /// <summary>Deck power curves for history loadouts. Env: PROBE_SCENARIO (name filter), DP_TURNS, DP_SHUFFLES.</summary>
+    public static async Task<int> DeckPowerProbe()
+    {
+        var all = RunHistoryScenarios.AllFights(RunHistoryScenarios.FindHistoryFiles(Environment.GetEnvironmentVariable("PROBE_HISTORY")), out _);
+        string? only = Environment.GetEnvironmentVariable("PROBE_SCENARIO");
+        foreach (var f in all.Where(f => only == null || f.Scenario.Name.Contains(only)))
+        {
+            var sw = Stopwatch.StartNew();
+            var r = await DeckPower.Measure(f.Scenario.Character, f.Scenario.Ascension, f.Scenario.Loadout, EnvInt("DP_TURNS", 8), EnvInt("DP_SHUFFLES", 4));
+            Console.WriteLine($"DP {f.Scenario.Name} deck {f.Scenario.Loadout.Deck.Count}: {r} ({sw.Elapsed.TotalSeconds:F1}s)");
+        }
+        return 0;
+    }
+
     public static int WriteVocab()
     {
         var path = Environment.GetEnvironmentVariable("GEN_VOCAB") ?? "vocab.json";
@@ -302,6 +324,12 @@ static class Modes
             ICombatBot bot = botName switch
             {
                 "rollout" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2),
+                "netrollfull" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 40) { RolloutBot = new Sts2Sim.Learning.NetBot(NetModel()) },
+                "rolld" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2) { Diverse = true },
+                "rolldj" => new BeamBot(weights: new HeuristicWeights(JunkCard: 3), rolloutSeeds: 4, rolloutTurns: 2) { Diverse = true },
+                "rollj" => new BeamBot(weights: new HeuristicWeights(JunkCard: 3), rolloutSeeds: 4, rolloutTurns: 2),
+                "netroll" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2) { RolloutBot = new Sts2Sim.Learning.NetBot(NetModel()) },
+                "netroll3" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 3) { RolloutBot = new Sts2Sim.Learning.NetBot(NetModel()) },
                 "adaptive" => new RoomAdaptiveBot(new BeamBot(rolloutSeeds: 4, rolloutTurns: 2), new BeamBot(width: 8, rolloutSeeds: 8, rolloutTurns: 3)),
                 "beam" => new BeamBot(),
                 "greedy" => new BeamBot(width: 1, verify: 0),
@@ -416,6 +444,12 @@ static class Modes
                 {
                     "net" => new Sts2Sim.Learning.NetBot(model),
                     "rollout" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2),
+                "netrollfull" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 40) { RolloutBot = new Sts2Sim.Learning.NetBot(NetModel()) },
+                "rolld" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2) { Diverse = true },
+                "rolldj" => new BeamBot(weights: new HeuristicWeights(JunkCard: 3), rolloutSeeds: 4, rolloutTurns: 2) { Diverse = true },
+                "rollj" => new BeamBot(weights: new HeuristicWeights(JunkCard: 3), rolloutSeeds: 4, rolloutTurns: 2),
+                "netroll" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2) { RolloutBot = new Sts2Sim.Learning.NetBot(NetModel()) },
+                "netroll3" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 3) { RolloutBot = new Sts2Sim.Learning.NetBot(NetModel()) },
                 "adaptive" => new RoomAdaptiveBot(new BeamBot(rolloutSeeds: 4, rolloutTurns: 2), new BeamBot(width: 8, rolloutSeeds: 8, rolloutTurns: 3)),
                     "beam" => new BeamBot(),
                     "vbeam" => new BeamBot().WithValue(ValueFn()),
@@ -479,6 +513,12 @@ static class Modes
             ICombatBot inner = combatName switch
             {
                 "rollout" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2),
+                "netrollfull" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 40) { RolloutBot = new Sts2Sim.Learning.NetBot(NetModel()) },
+                "rolld" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2) { Diverse = true },
+                "rolldj" => new BeamBot(weights: new HeuristicWeights(JunkCard: 3), rolloutSeeds: 4, rolloutTurns: 2) { Diverse = true },
+                "rollj" => new BeamBot(weights: new HeuristicWeights(JunkCard: 3), rolloutSeeds: 4, rolloutTurns: 2),
+                "netroll" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2) { RolloutBot = new Sts2Sim.Learning.NetBot(NetModel()) },
+                "netroll3" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 3) { RolloutBot = new Sts2Sim.Learning.NetBot(NetModel()) },
                 "adaptive" => new RoomAdaptiveBot(new BeamBot(rolloutSeeds: 4, rolloutTurns: 2), new BeamBot(width: 8, rolloutSeeds: 8, rolloutTurns: 3)),
                 "vbeam" => new BeamBot().WithValue(ValueFn()),
                 "beam" => new BeamBot(),
@@ -540,6 +580,114 @@ static class Modes
                 runOut.Flush();
             }
             Console.WriteLine("EXPLORERESULT " + System.Text.Json.JsonSerializer.Serialize(new { run = gi, character = ch, asc, won, attempts, bestFloor = best, minutes = Math.Round(sw.Elapsed.TotalMinutes, 1), error = lastErr }));
+        }
+        return 0;
+    }
+
+    /// <summary>
+    /// Resume a real run from its history file at a floor (default: start of the last act reached) and play it out.
+    /// The history only has the player's state, so run-level state (RNG positions, relic pools, odds) comes from a fresh
+    /// run of the same seed. Each of RESUME_N targets is Go-Explored: checkpoint before every map move, on death restore a
+    /// few floors back with re-randomized run RNG, until won or EXPLORE_MAX attempts / EXPLORE_MIN minutes. The first
+    /// segment keeps the seed's own RNG. RESUME_FORCE=OPTION[:CARD] forces an event option (e.g. EMPTY_CAGE)
+    /// and fills the card prompt it raises with CARD (e.g. STRIKE_SILENT); restores never go back before that choice.
+    /// Env: RESUME_FILE, RESUME_FLOOR, RESUME_N, RESUME_FORCE, EXPLORE_MAX, EXPLORE_MIN, RUN_COMBAT, NET_MODEL, RUN_MODEL,
+    /// RUN_T, RUN_VERBOSE, PROBE_SHARD, EXPLORE_RESEED.
+    /// </summary>
+    public static async Task<int> Resume()
+    {
+        string file = Environment.GetEnvironmentVariable("RESUME_FILE") ?? throw new ArgumentException("RESUME_FILE");
+        int? floor = int.TryParse(Environment.GetEnvironmentVariable("RESUME_FLOOR"), out var fl) ? fl : null;
+        int n = EnvInt("RESUME_N", 1), maxAttempts = EnvInt("EXPLORE_MAX", 1);
+        double budgetMin = double.Parse(Environment.GetEnvironmentVariable("EXPLORE_MIN") ?? "600", System.Globalization.CultureInfo.InvariantCulture);
+        var force = Environment.GetEnvironmentVariable("RESUME_FORCE")?.Split(':');
+        // EXPLORE_RESEED=0: keep the seed's RNG on restores; branches then differ only by decisions (needs RUN_T > 0)
+        bool reseed = Environment.GetEnvironmentVariable("EXPLORE_RESEED") != "0";
+        var shard = (Environment.GetEnvironmentVariable("PROBE_SHARD") ?? "0/1").Split('/').Select(int.Parse).ToArray();
+        var (h, lo, gold, act, seen) = RunHistoryScenarios.StateEntering(file, floor);
+        string ch = h.Players[0].Character.Entry;
+        var model = NetModel();
+        using var runModel = Environment.GetEnvironmentVariable("RUN_MODEL") is { Length: > 0 } rp ? new Sts2Sim.Runs.RunModel(rp) : null;
+        double temp = double.Parse(Environment.GetEnvironmentVariable("RUN_T") ?? "0", System.Globalization.CultureInfo.InvariantCulture);
+        string combatName = Environment.GetEnvironmentVariable("RUN_COMBAT") ?? "rollout";
+        Console.Error.WriteLine($"[resume] {ch} A{h.Ascension} seed {h.Seed} act {act + 1} hp {lo.CurrentHp}/{lo.MaxHp} gold {gold} " +
+            $"deck {lo.Deck.Count} relics [{string.Join(",", lo.Relics.Select(r => r.Id!.Entry))}] potions [{string.Join(",", lo.Potions.Select(x => x.Id!.Entry))}]");
+        for (int i = 0; i < n; i++)
+        {
+            int gi = i * shard[1] + shard[0];
+            ICombatBot combat = combatName switch
+            {
+                "rollout" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2),
+                "netrollfull" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 40) { RolloutBot = new Sts2Sim.Learning.NetBot(NetModel()) },
+                "rolld" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2) { Diverse = true },
+                "rolldj" => new BeamBot(weights: new HeuristicWeights(JunkCard: 3), rolloutSeeds: 4, rolloutTurns: 2) { Diverse = true },
+                "rollj" => new BeamBot(weights: new HeuristicWeights(JunkCard: 3), rolloutSeeds: 4, rolloutTurns: 2),
+                "netroll" => new BeamBot(rolloutSeeds: 4, rolloutTurns: 2) { RolloutBot = new Sts2Sim.Learning.NetBot(NetModel()) },
+                "adaptive" => new RoomAdaptiveBot(new BeamBot(rolloutSeeds: 4, rolloutTurns: 2), new BeamBot(width: 8, rolloutSeeds: 8, rolloutTurns: 3)),
+                "beam" => new BeamBot(),
+                _ => new Sts2Sim.Learning.NetBot(model),
+            };
+            Sts2Sim.Runs.IRunPolicy policy = runModel != null
+                ? new Sts2Sim.Runs.NetRunPolicy(combat, runModel, temp, 7919 + gi)
+                : new Sts2Sim.Runs.SimpleRunPolicy(combat, gi);
+            if (force != null) policy = new Sts2Sim.Runs.ForcedChoicePolicy(policy, force[0], force.Length > 1 ? force[1] : null);
+            var fresh = Sts2Sim.Runs.RunSession.Create(ch, h.Ascension, h.Seed, policy);
+            var save = MegaCrit.Sts2.Core.Runs.RunManager.Instance.ToSave(null);
+            fresh.Dispose();
+            var sp = save.Players[0];
+            sp.Deck = [.. lo.Deck]; // the save is serialized right away, so sharing the history objects is fine
+            sp.Relics = [.. lo.Relics];
+            sp.Potions = [.. lo.Potions];
+            sp.MaxPotionSlotCount = lo.MaxPotionSlots;
+            sp.MaxHp = lo.MaxHp;
+            sp.CurrentHp = lo.CurrentHp;
+            sp.Gold = gold;
+            save.CurrentActIndex = act;
+            save.VisitedMapCoords = [];
+            while (save.MapPointHistory.Count <= act) save.MapPointHistory.Add([]);
+            foreach (var e in seen) if (!save.EventsSeen.Contains(e)) save.EventsSeen.Add(e);
+            var start = CombatSession.SerializeRun(save);
+
+            var rng = new Random(104729 + gi);
+            var sw = Stopwatch.StartNew();
+            var ckpts = new List<(int floor, byte[] bytes, int trace)>();
+            var chain = new List<(int floor, byte[] bytes, int trace)>();
+            var path = new List<string>();      // trace of the surviving branch
+            var chainPath = new List<string>();
+            int chainFloor = -1, attempts = 0, best = 0;
+            var tries = new Dictionary<int, int>();
+            Sts2Sim.Runs.RunResult res;
+            Sts2Sim.Runs.RunSession.TraceCap = 1_000_000; // checkpoints index into the trace
+            // every target starts on the seed's own RNG (so the ancient offers what the real game offered); they diverge on restores
+            var rs = await Sts2Sim.Runs.RunSession.FromCheckpoint(start, policy);
+            while (true)
+            {
+                attempts++;
+                rs.SnapshotCombats = combatName != "net";
+                rs.NativeCombat = new Sts2Sim.Learning.NetBot(model);
+                rs.Verbose = Environment.GetEnvironmentVariable("RUN_VERBOSE") == "1";
+                var seg = rs;
+                rs.CheckpointSink = (r, b) => ckpts.Add((r.Run.TotalFloor, b, path.Count + seg.Trace.Count));
+                res = await rs.Play();
+                rs.Dispose();
+                path.AddRange(rs.Trace);
+                best = Math.Max(best, res.Floor);
+                Console.Error.WriteLine($"[resume] target {gi} attempt {attempts}: floor {res.Floor} won {res.Won} killed {res.KilledBy} err {res.Error} ({sw.Elapsed.TotalMinutes:F1} min)");
+                if (res.Won || attempts >= maxAttempts || sw.Elapsed.TotalMinutes > budgetMin || ckpts.Count < 2) break;
+                if (res.Floor >= chainFloor) { chainFloor = res.Floor; chain = [.. ckpts]; chainPath = [.. path]; }
+                int t = tries[res.Floor / 3] = tries.GetValueOrDefault(res.Floor / 3) + 1;
+                int back = 1 + Math.Min(8, t / 2);
+                while (rng.NextDouble() < 0.4) back++;
+                // checkpoint 0 is before the act's first room (the ancient): with re-randomized RNG its offer would change
+                int idx = Math.Clamp(chain.Count - back, force != null && reseed ? 1 : 0, chain.Count - 1);
+                var (_, bytes, tr) = chain[idx];
+                ckpts = chain.Take(idx).ToList();
+                path = chainPath.Take(tr).ToList();
+                rs = await Sts2Sim.Runs.RunSession.FromCheckpoint(bytes, policy, reseed ? (ulong)rng.NextInt64() : null);
+            }
+            Console.WriteLine("RESUMERESULT " + System.Text.Json.JsonSerializer.Serialize(new { target = gi, res.Won, attempts, bestFloor = best, res.Floor, res.Hp, res.MaxHp, res.KilledBy, res.Error, minutes = Math.Round(sw.Elapsed.TotalMinutes, 1), res.Gold, res.DeckSize }));
+            if (res.Won) foreach (var line in path) Console.WriteLine("   | " + line);
+            else foreach (var line in path.TakeLast(15)) Console.WriteLine("   | " + line);
         }
         return 0;
     }

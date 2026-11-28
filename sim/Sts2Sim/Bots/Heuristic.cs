@@ -18,6 +18,7 @@ public sealed record HeuristicWeights(
     double PotionCostEliteFactor = 0.6,
     double PotionCostBossFactor = 0.25,
     double Star = 1.0,
+    double JunkCard = 0.0,
     double Win = 1000.0,
     double Death = 1000.0);
 
@@ -101,6 +102,13 @@ public static class Heuristic
         v += PowerTerm(s.Player.Creature, buff: w.PlayerBuff, debuff: -w.PlayerDebuff);
         v -= Math.Max(0, rootPotions - s.Player.Potions.Count()) * PotionCost(s, w);
         v += (s.Player.PlayerCombatState?.Stars ?? 0) * w.Star;
+        if (w.JunkCard != 0 && s.Player.PlayerCombatState is { } pcs)
+        {
+            // status/curse cards still in circulation dilute every future draw (Dazed from Entomancer, Infection, Burns...)
+            int junk = pcs.Hand.Cards.Concat(pcs.DrawPile.Cards).Concat(pcs.DiscardPile.Cards)
+                .Count(c => c.Type is MegaCrit.Sts2.Core.Entities.Cards.CardType.Status or MegaCrit.Sts2.Core.Entities.Cards.CardType.Curse);
+            v -= junk * w.JunkCard;
+        }
         return v;
     }
 

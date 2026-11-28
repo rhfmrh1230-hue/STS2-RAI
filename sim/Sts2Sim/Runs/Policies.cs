@@ -68,3 +68,38 @@ public class SimpleRunPolicy(ICombatBot combat, int seed = 0) : IRunPolicy
         return choices.Count == 0 ? null : choices[Rng.Next(choices.Count)];
     }
 }
+
+/// <summary>
+/// Wraps a policy and forces one event choice (an option whose text key contains <paramref name="option"/>), then
+/// answers the next card prompt with cards of id <paramref name="cardId"/> (unupgraded first). E.g. Empty Cage removing
+/// two Strikes. Re-arms whenever the option is chosen again (after a checkpoint restore).
+/// </summary>
+public sealed class ForcedChoicePolicy(IRunPolicy inner, string option, string? cardId) : IRunPolicy
+{
+    bool _armed;
+    public ICombatBot Combat => inner.Combat;
+    public MapPoint ChooseMapPoint(RunSession r, IReadOnlyList<MapPoint> options) => inner.ChooseMapPoint(r, options);
+
+    public int ChooseEventOption(RunSession r, EventModel ev, IReadOnlyList<EventOption> options)
+    {
+        for (int i = 0; i < options.Count; i++)
+            if (options[i].TextKey.Contains(option, StringComparison.OrdinalIgnoreCase)) { _armed = cardId != null; return i; }
+        return inner.ChooseEventOption(r, ev, options);
+    }
+
+    public IReadOnlyList<int> ChooseCards(RunSession r, IReadOnlyList<CardModel> options, int min, int max)
+    {
+        if (!_armed) return inner.ChooseCards(r, options, min, max);
+        _armed = false;
+        var pick = Enumerable.Range(0, options.Count).Where(i => options[i].Id.Entry == cardId)
+            .OrderBy(i => options[i].CurrentUpgradeLevel).Take(max).ToList();
+        if (pick.Count < min) pick.AddRange(inner.ChooseCards(r, options, min, max).Where(i => !pick.Contains(i)).Take(min - pick.Count));
+        return pick;
+    }
+
+    public int ChooseRestOption(RunSession r, IReadOnlyList<RestSiteOption> options) => inner.ChooseRestOption(r, options);
+    public CardRewardSelection ChooseCardReward(RunSession r, IReadOnlyList<CardCreationResult> options, IReadOnlyList<CardRewardAlternative> alternatives) =>
+        inner.ChooseCardReward(r, options, alternatives);
+    public bool TakeReward(RunSession r, Reward reward) => inner.TakeReward(r, reward);
+    public MerchantEntry? ChoosePurchase(RunSession r, IReadOnlyList<MerchantEntry> affordable) => inner.ChoosePurchase(r, affordable);
+}

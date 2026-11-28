@@ -63,6 +63,7 @@ public sealed class RunSession
     AbstractRoom? _handledRoom;
 
     public static int MaxSteps = 5000;
+    public static int TraceCap = 400;
 
     RunSession(RunState run, IRunPolicy policy) { Run = run; Policy = policy; }
 
@@ -136,7 +137,7 @@ public sealed class RunSession
     void Log(string s)
     {
         Trace.Add(s);
-        if (Trace.Count > 400) Trace.RemoveAt(0);
+        if (Trace.Count > TraceCap) Trace.RemoveAt(0);
         if (Verbose) Console.WriteLine(s);
     }
 

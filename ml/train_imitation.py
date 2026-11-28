@@ -52,6 +52,9 @@ def main():
     meta, arrays = load_dir(args.data)
     split = np.asarray(arrays["split"])
     train_idx, test_idx = np.where(split == 0)[0], np.where(split == 1)[0]
+    if len(test_idx) == 0 and "combat" in arrays:  # data without a split (self-play / explore): hold out 10% of combats
+        held = (np.asarray(arrays["combat"]) % 10) == 0
+        train_idx, test_idx = np.where(~held)[0], np.where(held)[0]
     if len(test_idx) == 0:  # tiny smoke datasets
         test_idx = train_idx
     print(f"samples {meta['samples']} train {len(train_idx)} test {len(test_idx)} device {device}")

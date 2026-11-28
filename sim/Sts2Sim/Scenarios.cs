@@ -130,6 +130,28 @@ public static class RunHistoryScenarios
         return list;
     }
 
+    /// <summary>
+    /// The player's state entering 1-based run floor <paramref name="floor"/> of a history file (default: the first floor
+    /// of the last act reached), with gold, the act index and the events already seen — to resume the run in the sim.
+    /// </summary>
+    public static (RunHistory h, Loadout loadout, int gold, int act, List<ModelId> eventsSeen) StateEntering(string path, int? floor = null)
+    {
+        var h = Load(path);
+        var p = h.Players[0];
+        var floors = h.MapPointHistory.SelectMany((act, ai) => act.Select(e => (entry: e, act: ai))).ToList();
+        int f = floor ?? floors.Count - h.MapPointHistory[^1].Count + 1;
+        if (f < 1 || f > floors.Count) throw new ArgumentOutOfRangeException(nameof(floor), $"floor {f} of {floors.Count}");
+        int i = f - 1;
+        var later = floors.Skip(i).Select(x => x.entry.PlayerStats[0]).Reverse().ToList();
+        var prev = i > 0 ? floors[i - 1].entry.PlayerStats[0] : null;
+        var here = floors[i].entry.PlayerStats[0];
+        var lo = LoadoutEntering(p, f, later, here, prev);
+        int gold = prev?.CurrentGold ?? here.CurrentGold - here.GoldGained + here.GoldSpent + here.GoldLost + here.GoldStolen;
+        var seen = floors.Take(i).SelectMany(x => x.entry.Rooms).Where(r => r.RoomType == MegaCrit.Sts2.Core.Rooms.RoomType.Event && r.ModelId != null)
+            .Select(r => r.ModelId!).Distinct().ToList();
+        return (h, lo, gold, floors[i].act, seen);
+    }
+
     internal static Loadout LoadoutEntering(RunHistoryPlayer p, int floor, List<PlayerMapPointHistoryEntry> laterFloorsReversed,
         PlayerMapPointHistoryEntry here, PlayerMapPointHistoryEntry? previous)
     {
@@ -147,8 +169,12 @@ public static class RunHistoryScenarios
         {
             foreach (var t in g.CardsTransformed)
             {
-                int k = deck.FindIndex(c => c.Id == t.FinalCard.Id);
-                if (k >= 0 && !Before(t.FinalCard.FloorAddedToDeck)) deck.RemoveAt(k);
+                // a result added on/after `floor` was never in `deck`; otherwise remove that exact card, not another copy
+                if (Before(t.FinalCard.FloorAddedToDeck))
+                {
+                    int k = deck.FindIndex(c => c.Id == t.FinalCard.Id && c.FloorAddedToDeck == t.FinalCard.FloorAddedToDeck);
+                    if (k >= 0) deck.RemoveAt(k);
+                }
                 if (Before(t.OriginalCard.FloorAddedToDeck)) deck.Add(Clone(t.OriginalCard));
             }
             foreach (var c in g.CardsRemoved) if (Before(c.FloorAddedToDeck)) deck.Add(Clone(c));
