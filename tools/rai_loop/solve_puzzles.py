@@ -12,14 +12,16 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import loop
 
 D = f"{loop.U}/puzzles/v1"
-BUILD = f"{loop.U}/build_x1/Sts2Sim.Probe.dll"  # build_p7 + ExploreBot
+# the current simulator build (tools/server_setup.sh creates build_main); SIM_BUILD overrides
+BUILD = os.environ.get("SIM_BUILD") or next((p for p in (f"{loop.U}/build_main/Sts2Sim.Probe.dll", f"{loop.U}/build_x3/Sts2Sim.Probe.dll")
+                                             if os.path.exists(p)), f"{loop.U}/build_main/Sts2Sim.Probe.dll")
 BANNED = ("test_eval", "test", "sealed40", "sealed_a10", "exam_hard40")
 NET = {"r2tf": f"{loop.U}/loop/r2tf", "r6": f"{loop.AUTO}/r6/cand", "r9": f"{loop.AUTO}/r9/cand"}
 METHODS = {  # name: (bot, net, extra env)
     "explore": ("explore", "r2tf", {"EXPLORE_SEC": "1200"}),        # Go-Explore archive search (new method)
     "explore3": ("explore", "r2tf", {"EXPLORE_SEC": "1200", "EXPLORE_PARETO": "1", "EXPLORE_WINSCORE": "1",  # + pruning, win value
-                                    "_BUILD": f"{loop.U}/build_x3/Sts2Sim.Probe.dll"}),
-    "explore2": ("explore", "r2tf", {"EXPLORE_SEC": "1200", "_BUILD": f"{loop.U}/build_x2/Sts2Sim.Probe.dll"}),  # + Test Subject forms
+                                    }),
+    "explore2": ("explore", "r2tf", {"EXPLORE_SEC": "1200"}),  # + Test Subject forms
     "base": ("oracle10fnv", "r2tf", {}),                      # reproduces the loss (check)
     "w16": ("oracle16fnv", "r2tf", {}),
     "seed1": ("oracle10fnv", "r2tf", {"ORACLE_SEED": "1"}),

@@ -28,7 +28,7 @@ import datetime as dt, glob, gzip, json, os, shutil, signal, subprocess, sys, ti
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 U = f"{ROOT}/_userdata"
 AUTO = f"{U}/loop/auto"
-DOTNET = os.path.expanduser("~/.dotnet/dotnet")
+DOTNET = os.environ.get("DOTNET") or shutil.which("dotnet") or os.path.expanduser("~/.dotnet/dotnet")
 PY = f"{ROOT}/.venv/bin/python"
 BIG = 20000  # queue indices filled at stop (more than any job has items)
 
