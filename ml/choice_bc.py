@@ -6,11 +6,16 @@ usage: python ml/choice_bc.py --train TRAIN.jsonl.gz --test TEST.jsonl.gz --voca
 """
 import argparse, gzip, json
 import numpy as np, torch, torch.nn.functional as F
-from run_ppo import RunNet, load, batch, load_grown
+from run_ppo import RunNet, load, batch, load_grown, make_run_net
 
 
 def kinds_of(path):
     return np.array([json.loads(l).get("kind", "card") for l in gzip.open(path, "rt")])
+
+
+def w_of(path):
+    """Per-record loss weight (field "w", default 1): e.g. same-seed teacher labels mixed into human data."""
+    return np.array([json.loads(l).get("w", 1.0) for l in gzip.open(path, "rt")], np.float32)
 
 
 def asc_of(path):
@@ -38,15 +43,15 @@ def evaluate(net, d, kinds, dev):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--train", required=True); ap.add_argument("--test", required=True); ap.add_argument("--vocab", required=True)
-    ap.add_argument("--init", required=True); ap.add_argument("--out", required=True)
+    ap.add_argument("--init", default=None); ap.add_argument("--arch", default=None, help="tf = transformer (when no --init)"); ap.add_argument("--out", required=True)
     ap.add_argument("--hi_w", type=float, default=1.0, help="loss weight of decisions from ascension >= 8 runs")
     ap.add_argument("--epochs", type=int, default=12); ap.add_argument("--lr", type=float, default=3e-4); ap.add_argument("--bs", type=int, default=256)
     a = ap.parse_args()
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    net = RunNet(json.load(open(a.vocab))).to(dev); load_grown(net, torch.load(a.init, map_location=dev))
+    net = make_run_net(json.load(open(a.vocab)), torch.load(a.init, map_location="cpu") if a.init else None, a.arch).to(dev)
     tr, te = load([a.train]), load([a.test])
     ktr, kte = kinds_of(a.train), kinds_of(a.test)
-    wtr = np.where(asc_of(a.train) >= 8, a.hi_w, 1.0).astype(np.float32)
+    wtr = np.where(asc_of(a.train) >= 8, a.hi_w, 1.0).astype(np.float32) * w_of(a.train)
     hi_te = asc_of(a.test) >= 8
     print(json.dumps({"train": len(tr["a"]), "test": len(te["a"]), "before": evaluate(net, te, kte, dev)}), flush=True)
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=0.05)

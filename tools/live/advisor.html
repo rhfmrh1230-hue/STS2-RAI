@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RAI 다음 수</title>
+<style>
+  body { color-scheme: dark; background: #161b23; color: #f4f6fa; font: 1rem system-ui; margin: 2rem auto; padding: 0 1rem; max-width: 42rem; }
+  h1 { font-size: 1.25rem; }
+  #action { font-size: 1.7rem; color: #b4e4ba; }
+  #state { line-height: 1.6; white-space: pre-line; }
+</style>
+<h1>다음 수</h1>
+<p id="action" aria-live="polite">게임 연결 대기 중</p>
+<p id="state"></p>
+<script>
+  const action = document.querySelector('#action');
+  const state = document.querySelector('#state');
+  const messages = {
+    offline: '게임 연결 대기 중', idle: '전투 대기 중',
+    busy: '행동 처리 중', unsupported: '이 상태는 추천할 수 없습니다',
+  };
+  async function update() {
+    try {
+      const response = await fetch('/advice', { cache: 'no-store' });
+      if (!response.ok) throw new Error(response.status);
+      const result = await response.json();
+      const a = result.action;
+      const v = result.view;
+      action.textContent = a ? [a.type, a.slot ? `${a.slot}번` : '', a.name, a.target ? `→ ${a.target}` : ''].filter(Boolean).join(' ') : messages[result.status];
+      state.textContent = v ? [
+        `${v.floor}층 · ${v.turn}턴 · HP ${v.hp}/${v.maxHp} · 방어 ${v.block} · 에너지 ${v.energy}`,
+        v.hand.join(' · '),
+        ...v.enemies.map(e => `${e.name} · HP ${e.hp} · 방어 ${e.block} · ${e.intent}`),
+      ].join('\n') : '';
+    } catch {
+      action.textContent = '추천기 연결 대기 중';
+      state.textContent = '';
+    } finally {
+      setTimeout(update, 200);
+    }
+  }
+  update();
+</script>
+</html>

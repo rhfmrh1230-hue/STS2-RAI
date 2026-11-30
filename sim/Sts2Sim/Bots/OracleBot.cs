@@ -13,9 +13,24 @@ public sealed class OracleBot(int frontier = 6, int linesPerNode = 5, int innerW
     HeuristicWeights? weights = null, Learning.OnnxModel? policy = null, int netLines = 0, double temperature = 1.0,
     int threatTurns = 0, double threatWeight = 0.5, double threatDecay = 0.7, Func<CombatSession, double>? value = null, double valueScale = 60) : ICombatBot
 {
-    readonly Random _rng = new(4242);
+    // only used to sample the net's candidate lines; ORACLE_SEED lets a retry explore different lines (the game seed is unchanged)
+    readonly Random _rng = new(int.TryParse(Environment.GetEnvironmentVariable("ORACLE_SEED"), out var sd) ? sd : 4242);
     // potions are worth a fixed amount of HP wherever they are used: drink one only if it saves more HP than that
-    readonly HeuristicWeights _w = weights ?? new HeuristicWeights(JunkCard: 3, PotionCost: 8, FlatPotionCost: true);
+    readonly HeuristicWeights _w0 = weights ?? new HeuristicWeights(JunkCard: 3, PotionCost: 8, FlatPotionCost: true);
+    // weights of the current search: the act's last boss (act 1 boss, act 2 boss, act 3 second boss) is followed by an
+    // act transition, so only surviving matters there - HP is nearly worthless and potions are worth keeping (user rule)
+    HeuristicWeights _cw = null!;
+    public static readonly bool ConserveAtActBoss = Environment.GetEnvironmentVariable("ORACLE_ACT_BOSS_CONSERVE") != "0";
+    static double EnvD(string k, double d) => double.TryParse(Environment.GetEnvironmentVariable(k), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var v) ? v : d;
+    static readonly double ActBossHp = EnvD("ORACLE_ACT_BOSS_HP_W", 0.05), ActBossPotion = EnvD("ORACLE_ACT_BOSS_POTION", 40);
+
+    public static bool IsActFinalBoss(CombatSession s)
+    {
+        if (s.RoomType != MegaCrit.Sts2.Core.Rooms.RoomType.Boss) return false;
+        var act = s.Run?.Act;
+        var second = act?.SecondBossEncounter?.Id.Entry;
+        return second == null || second == s.Snapshot.EncounterId;
+    }
     CombatSnapshot? _plan;
     public string Name => $"oracle{frontier}x{linesPerNode}{(netLines > 0 ? $"n{netLines}" : "")}{(threatTurns > 0 ? $"f{threatTurns}" : "")}{(value != null ? "v" : "")}";
 
@@ -55,15 +70,24 @@ public sealed class OracleBot(int frontier = 6, int linesPerNode = 5, int innerW
 
     public async Task<CombatSession> PlayTurn(CombatSession s)
     {
-        if (_plan == null || !IsPrefix(s.Snapshot, _plan)) _plan = await Search(s);
+        // read the starting state first: searching steps this same session forward (Restore extends the live session in
+        // place), so s.Snapshot is no longer the starting state after Search
+        var start = s.Snapshot;
+        bool usedUp = _plan != null && _plan.Actions.Count <= start.Actions.Count;
+        if (_plan == null || usedUp || !IsPrefix(start, _plan)) _plan = await Search(s);
         // execute through the end of this turn (or the whole plan if it ends the fight)
         var acts = _plan.Actions;
-        int i = s.Snapshot.Actions.Count;
+        int i = start.Actions.Count;
         while (i < acts.Count && acts[i] is not EndTurn) i++;
         int stop = Math.Min(acts.Count, i + 1);
-        var target = new CombatSnapshot(s.Snapshot.BaseRun, s.Snapshot.EncounterId, acts.Take(stop).ToImmutableList());
+        var target = new CombatSnapshot(start.BaseRun, start.EncounterId, acts.Take(stop).ToImmutableList());
+        bool endsTurn = stop > start.Actions.Count && acts[stop - 1] is EndTurn;
         var r = await CombatSession.Restore(target);
-        if (!r.IsOver && stop >= acts.Count && r.Decision == DecisionKind.Play) await r.Step(new EndTurn()); // plan ran out
+        // plan ran out in the middle of a turn: end it. Not when the plan itself just ended the turn - a second EndTurn
+        // would skip the whole next turn.
+        if (!r.IsOver && stop >= acts.Count && !endsTurn && r.Decision == DecisionKind.Play) await r.Step(new EndTurn());
+        // still on the same selection (the new search found nothing either): give an answer so the fight goes on
+        if (!r.IsOver && r.Decision == DecisionKind.CardSelect && r.Snapshot.Actions.Count <= start.Actions.Count) await r.Step(r.LegalActions()[0]);
         return r;
     }
 
@@ -76,8 +100,16 @@ public sealed class OracleBot(int frontier = 6, int linesPerNode = 5, int innerW
 
     async Task<CombatSnapshot> Search(CombatSession s)
     {
+        _cw = _w0;
+        if (ConserveAtActBoss && IsActFinalBoss(s))
+        {
+            // the run's very last boss (act 3) ends the game: nothing is worth keeping; earlier act bosses: keep potions
+            bool lastAct = s.Run != null && s.Run.CurrentActIndex >= s.Run.Acts.Count - 1;
+            _cw = _w0 with { Hp = ActBossHp, PotionCost = lastAct ? 0 : ActBossPotion };
+        }
         int rootPotions = s.Player.Potions.Count();
-        var front = new List<Node> { new(s.Snapshot, 0) };
+        var root = s.Snapshot; // taken before the search steps the session
+        var front = new List<Node> { new(root, 0) };
         Node? bestWin = null, bestAlive = null;
         int? winTurn = null;
         for (int turn = 0; turn < maxTurns && front.Count > 0; turn++)
@@ -95,7 +127,7 @@ public sealed class OracleBot(int frontier = 6, int linesPerNode = 5, int innerW
                     {
                         if (r.Won)
                         {
-                            double v = Heuristic.Terminal(r, rootPotions, _w);
+                            double v = Heuristic.Terminal(r, rootPotions, _cw);
                             if (bestWin == null || v > bestWin.Score) bestWin = new Node(r.Snapshot, v, r.Player.Creature.CurrentHp);
                             winTurn ??= turn;
                         }
@@ -104,11 +136,12 @@ public sealed class OracleBot(int frontier = 6, int linesPerNode = 5, int innerW
                     if (!seen.Add(r.StateKey())) continue;
                     // frontier score: learned value of this next-turn-start state (win prob + HP) if available, else the heuristic
                     double score = value != null
-                        ? valueScale * value(r) - _w.PotionCost * Math.Max(0, rootPotions - r.Player.Potions.Count())
-                        : Heuristic.AfterEnemyTurn(r, rootPotions, _w);
+                        ? valueScale * value(r) - _cw.PotionCost * Math.Max(0, rootPotions - r.Player.Potions.Count())
+                        : Heuristic.AfterEnemyTurn(r, rootPotions, _cw);
                     int hpNow = r.Player.Creature.CurrentHp, enemyHp = r.State?.Enemies.Where(e => e.IsAlive).Sum(e => e.CurrentHp + e.Block) ?? 0;
                     var snapNow = r.Snapshot;
                     if (threatTurns > 0) score -= threatWeight * await FutureThreat(snapNow, threatTurns);
+                    score += EncounterRules.Adjust(r);
                     var n = new Node(snapNow, score, hpNow, enemyHp);
                     next.Add(n);
                     if (bestAlive == null || n.Score > bestAlive.Score) bestAlive = n;
@@ -122,7 +155,19 @@ public sealed class OracleBot(int frontier = 6, int linesPerNode = 5, int innerW
                 if (turn >= winTurn + 3) break;
             }
         }
-        return (bestWin ?? bestAlive ?? new Node(s.Snapshot, 0)).Snap;
+        // no line survives: no plan (the starting state), so PlayTurn just ends the turn / answers the selection
+        if (Environment.GetEnvironmentVariable("PLAN_TRACE") == "1" && bestWin == null && bestAlive == null)
+        {
+            var now = s.Snapshot;
+            string tried = "";
+            if (now.Actions.Count > root.Actions.Count && now.Actions[root.Actions.Count] is PlayCard pc)
+            {
+                var at = await CombatSession.Restore(root);
+                tried = $"{at.Player.PlayerCombatState!.Hand.Cards[pc.HandIndex].Id.Entry} (turn {at.Player.PlayerCombatState.TurnNumber}, hp {at.Player.Creature.CurrentHp}, hand [{string.Join(",", at.Player.PlayerCombatState.Hand.Cards.Select(c => c.Id.Entry))}])";
+            }
+            Console.Error.WriteLine($"PLAN no surviving line from {root.Actions.Count}; session was moved to {now.Actions.Count}; the old fallback would have returned that, after playing {tried}");
+        }
+        return (bestWin ?? bestAlive ?? new Node(root, 0)).Snap;
     }
 
     /// <summary>Candidate lines for the turn starting at <paramref name="start"/>: snapshots at a point where EndTurn is legal
@@ -133,8 +178,8 @@ public sealed class OracleBot(int frontier = 6, int linesPerNode = 5, int innerW
         var stops = new List<(CombatSnapshot snap, double q, (int, int, int, int) sig, bool won)>();
         void Consider(CombatSession x)
         {
-            if (x.IsOver) { if (x.Won) stops.Add((x.Snapshot, Heuristic.Terminal(x, rootPotions, _w), default, true)); return; }
-            if (x.Decision == DecisionKind.Play) stops.Add((x.Snapshot, Heuristic.BeforeEndTurn(x, rootPotions, _w), BeamBot.Signature(x), false));
+            if (x.IsOver) { if (x.Won) stops.Add((x.Snapshot, Heuristic.Terminal(x, rootPotions, _cw), default, true)); return; }
+            if (x.Decision == DecisionKind.Play) stops.Add((x.Snapshot, Heuristic.BeforeEndTurn(x, rootPotions, _cw), BeamBot.Signature(x), false));
         }
         Consider(live);
         var beam = new List<(CombatSnapshot snap, double q)> { (start, 0) };
@@ -154,7 +199,7 @@ public sealed class OracleBot(int frontier = 6, int linesPerNode = 5, int innerW
                     await live.Step(a);
                     if (!seen.Add(live.StateKey())) continue;
                     Consider(live);
-                    if (!live.IsOver) nx.Add((live.Snapshot, Heuristic.BeforeEndTurn(live, rootPotions, _w)));
+                    if (!live.IsOver) nx.Add((live.Snapshot, Heuristic.BeforeEndTurn(live, rootPotions, _cw)));
                 }
             }
             beam = nx.OrderByDescending(x => x.Item2).Take(innerWidth).ToList();

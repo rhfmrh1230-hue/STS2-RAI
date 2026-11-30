@@ -172,12 +172,18 @@ public sealed class NetRunPolicy(ICombatBot combat, RunModel? model, double temp
     /// <summary>Called at every card-reward screen with the offered cards and the run-net input (teacher data dumps).</summary>
     public Action<RunSession, IReadOnlyList<CardModel>, RunFeatures.Sample>? RewardSink;
     public int Decisions;
+    /// <summary>
+    /// Called at every decision with 2+ candidates: (decision ordinal = <see cref="Decisions"/> - 1, input, policy's pick,
+    /// logits) -> the pick to play. Used by the same-seed choice teacher to record decision points and force alternatives.
+    /// </summary>
+    public Func<int, RunFeatures.Sample, int, double[], int>? Hook;
 
     int Decide(RunSession r, RunFeatures.Sample x)
     {
         Decisions++;
         int n = x.NCands;
         if (n <= 1) return 0;
+        int pickOverride(int p0, double[] lg) => Hook == null ? p0 : Math.Clamp(Hook(Decisions - 1, x, p0, lg), 0, n - 1);
         double[] logits;
         if (model == null) logits = new double[n];
         else logits = model.Run(x).logits.Take(n).Select(v => (double)v).ToArray();
@@ -185,7 +191,7 @@ public sealed class NetRunPolicy(ICombatBot combat, RunModel? model, double temp
         double lp;
         if (temperature <= 0)
         {
-            pick = Array.IndexOf(logits, logits.Max());
+            pick = pickOverride(Array.IndexOf(logits, logits.Max()), logits);
             lp = 0;
         }
         else

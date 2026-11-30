@@ -24,6 +24,12 @@ public static class BotRunner
         return es.Where(e => e.IsAlive).Sum(e => e.CurrentHp) / max;
     }
 
+    // a combat must end: the game itself has no turn limit, so a fight neither side can finish (or a bot that stops making
+    // progress) would otherwise spin forever. COMBAT_MAX_TURNS / COMBAT_MAX_SEC; such a fight counts as lost, Error "limit: ...".
+    static readonly int MaxTurns = int.TryParse(Environment.GetEnvironmentVariable("COMBAT_MAX_TURNS"), out var t) ? t : 60;
+    static readonly int MaxSec = int.TryParse(Environment.GetEnvironmentVariable("COMBAT_MAX_SEC"), out var x) ? x : 3600;
+    static readonly bool Trace = Environment.GetEnvironmentVariable("FIGHT_TRACE") == "1";
+
     public static async Task<Result> PlayCombat(ICombatBot bot, CombatScenario scenario)
     {
         var sw = Stopwatch.StartNew();
@@ -33,7 +39,25 @@ public static class BotRunner
         {
             s = await scenario.Start();
             startHp = s.Player.Creature.CurrentHp;
-            while (!s.IsOver) s = await bot.PlayTurn(s);
+            int stalls = 0;
+            while (!s.IsOver)
+            {
+                int steps = s.StepCount;
+                s = await bot.PlayTurn(s);
+                int turn = s.Player.PlayerCombatState?.TurnNumber ?? 0;
+                if (Trace) Console.Error.WriteLine($"FTURN turn {turn} steps {s.StepCount} hp {s.Player.Creature.CurrentHp} decision {(s.IsOver ? "over" : s.Decision.ToString())} " +
+                    $"enemies [{string.Join(", ", s.State?.Enemies.Select(e => $"{e.Monster?.Id.Entry} {e.CurrentHp}/{e.MaxHp} +{e.Block}") ?? [])}] sec {sw.Elapsed.TotalSeconds:F0}");
+                if (Trace && !s.IsOver && s.Decision == DecisionKind.CardSelect && s.PendingSelect is { } ps)
+                    Console.Error.WriteLine($"FSELECT turn {turn} min {ps.MinSelect} max {ps.MaxSelect} options [{string.Join(",", ps.Options.Select(c => c.Id.Entry))}] legal {s.LegalActions().Count} last [{string.Join(" | ", s.Snapshot.Actions.TakeLast(4))}] " +
+                        $"hand [{string.Join(",", s.Player.PlayerCombatState!.Hand.Cards.Select(c => c.Id.Entry))}]");
+                // heartbeat on stdout: a long fight that still advances is not a stuck one (the loop's stall watchdog reads this)
+                if (!s.IsOver) Console.WriteLine($"FBEAT turn {turn} sec {sw.Elapsed.TotalSeconds:F0}");
+                if (s.IsOver) break;
+                stalls = s.StepCount == steps ? stalls + 1 : 0;
+                string? limit = stalls >= 3 ? "no progress" : turn > MaxTurns ? $"{MaxTurns} turns" : sw.Elapsed.TotalSeconds > MaxSec ? $"{MaxSec} s" : null;
+                if (limit != null)
+                    return new Result(false, 0, s.Player.Creature.MaxHp, startHp, turn, s.StepCount, sw.Elapsed.TotalMilliseconds, $"limit: {limit}", EnemyLeft(s));
+            }
             return new Result(s.Won, s.Player.Creature.CurrentHp, s.Player.Creature.MaxHp, startHp - s.Player.Creature.CurrentHp,
                 s.Player.PlayerCombatState?.TurnNumber ?? 0, s.StepCount, sw.Elapsed.TotalMilliseconds, null, s.Won ? 0 : EnemyLeft(s));
         }

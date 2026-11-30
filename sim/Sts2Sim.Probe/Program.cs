@@ -5,6 +5,8 @@ using Sts2Sim;
 using Sts2Sim.Bots;
 
 // Test driver for the headless simulator. Modes (env PROBE_MODE): one | bench | sweep | snapshot
+if (Env("PROBE_MODE") == "advisor") return await Modes.Advisor();
+
 return HeadlessLoop.Run(async () =>
 {
     SimHost.Boot(verbose: Env("PROBE_VERBOSE") == "1");
@@ -34,6 +36,8 @@ return HeadlessLoop.Run(async () =>
         "xit" => await Modes.XitMode(),
         "run" => await Modes.RunMode(),
         "explore" => await Modes.Explore(),
+        "runteach" => await Modes.RunTeach(),
+        "liveplan" => await Modes.LivePlan(),
         "resume" => await Modes.Resume(),
         "fight" => await Modes.Fight(),
         var m => throw new ArgumentException($"unknown PROBE_MODE {m}"),
@@ -42,7 +46,7 @@ return HeadlessLoop.Run(async () =>
 
 static string? Env(string k) => Environment.GetEnvironmentVariable(k);
 
-static class Modes
+static partial class Modes
 {
     static int EnvInt(string k, int d) => int.TryParse(Environment.GetEnvironmentVariable(k), out var v) ? v : d;
 
@@ -188,13 +192,26 @@ static class Modes
                     _ => MakeBot(bn),
                 };
                 if (benchTeach != null) bot = new Sts2Sim.Learning.RecordingTeacherBot(bot, benchTeach, $"b_{f.Scenario.Name}");
+                Console.WriteLine($"FSTART {f.Scenario.Name} bot {bot.Name}");
                 var r = await BotRunner.PlayCombat(bot, f.Scenario);
+                bool firstWon = r.Won;
+                string? retryBot = null;
+                // BOTS_RETRY: a lost fight is replayed with stronger bots (decisions recorded too: winning lines of hard fights)
+                foreach (var rb in (Environment.GetEnvironmentVariable("BOTS_RETRY") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    if (r.Won || r.Error?.StartsWith("limit") == true) break;
+                    ICombatBot b2 = MakeBot(rb);
+                    if (benchTeach != null) b2 = new Sts2Sim.Learning.RecordingTeacherBot(b2, benchTeach, $"b_{f.Scenario.Name}#{rb}");
+                    r = await BotRunner.PlayCombat(b2, f.Scenario);
+                    retryBot = rb;
+                    Console.WriteLine("BRETRY " + System.Text.Json.JsonSerializer.Serialize(new { scenario = f.Scenario.Name, encounter = f.Scenario.Encounter, bot = rb, won = r.Won, hp = r.Hp }));
+                }
                 Console.WriteLine("RESULT " + System.Text.Json.JsonSerializer.Serialize(new
                 {
                     bot = bot.Name, scenario = f.Scenario.Name, character = f.Scenario.Character, encounter = f.Scenario.Encounter,
                     room = f.RoomType, act = f.Act, split = SplitOf(f.Scenario.Name), startHp = f.Scenario.Loadout.CurrentHp, maxHp = f.Scenario.Loadout.MaxHp,
                     humanHpAfter = f.HumanHpAfter, humanDied = f.HumanDied,
-                    won = r.Won, hp = r.Hp, turns = r.Turns, actions = r.Actions, ms = Math.Round(r.Ms), error = r.Error,
+                    won = r.Won, hp = r.Hp, turns = r.Turns, actions = r.Actions, ms = Math.Round(r.Ms), error = r.Error, firstWon, retryBot,
                 }));
             }
         return 0;
@@ -437,6 +454,10 @@ static class Modes
         "oracle10v" => new OracleBot(frontier: 10, linesPerNode: 6, value: ValueFn()),
         "oracle10fv" => new OracleBot(frontier: 10, linesPerNode: 6, threatTurns: 3, value: ValueFn(), threatWeight: 0.3),
         "oracle10fnv" => new OracleBot(frontier: 10, linesPerNode: 6, threatTurns: 3, threatWeight: 0.3, policy: NetModel(), netLines: 4, value: ValueFn()),
+        "oracle16fnv" => new OracleBot(frontier: 16, linesPerNode: 8, threatTurns: 3, threatWeight: 0.3, policy: NetModel(), netLines: 6, value: ValueFn()),
+        "oracle24fnv" => new OracleBot(frontier: 24, linesPerNode: 10, threatTurns: 3, threatWeight: 0.3, policy: NetModel(), netLines: 8, value: ValueFn()),
+        "explore" => new ExploreBot(NetModel(), EnvInt("EXPLORE_SEC", 1200), EnvInt("EXPLORE_SEED", 1)),
+        "oracle48fnv" => new OracleBot(frontier: 48, linesPerNode: 12, threatTurns: 3, threatWeight: 0.3, policy: NetModel(), netLines: 12, value: ValueFn()),
         "oracle6fnv" => new OracleBot(frontier: 6, linesPerNode: 5, threatTurns: 3, threatWeight: 0.3, policy: NetModel(), netLines: 3, value: ValueFn()),
         "oracle10fn" => new OracleBot(frontier: 10, linesPerNode: 6, threatTurns: 3, policy: NetModel(), netLines: 4),
         "oraclen" => new OracleBot(policy: NetModel(), netLines: 4),
@@ -484,32 +505,112 @@ static class Modes
                 if (path.Floors.Count > 0) seed = hist.Seed; // acts whose map matched (a later act may fail to match)
             }
             bool humanWon = !fights.Any(f => f.HumanDied);
-            double gap = 0; // human HP after the previous fight minus bot HP after it
-            int survived = 0, botDiedFloor = -1;
-            double botLoss = 0, humanLoss = 0;
-            var sw = Stopwatch.StartNew();
-            foreach (var f in fights)
+            // GAUNTLET_ROOMS=elite,boss (independent mode only): play only fights in these rooms; "cleared" then means all of
+            // those were won, and "humanWon" still refers to the whole run
+            if (Environment.GetEnvironmentVariable("GAUNTLET_ROOMS") is { Length: > 0 } roomsEnv)
             {
-                var lo = f.Scenario.Loadout;
-                int enter = (int)Math.Min(lo.MaxHp, Math.Round(lo.CurrentHp - gap));
-                if (enter <= 0) { botDiedFloor = f.Floor; break; }
-                var sc = f.Scenario with { Loadout = lo with { CurrentHp = enter } };
+                if (Environment.GetEnvironmentVariable("GAUNTLET_INDEPENDENT") != "1") throw new ArgumentException("GAUNTLET_ROOMS needs GAUNTLET_INDEPENDENT=1");
+                var rooms = roomsEnv.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(r => r.ToLowerInvariant()).ToHashSet();
+                fights = fights.Where(f => rooms.Contains(f.RoomType.ToLowerInvariant())).ToList();
+                if (fights.Count == 0) continue;
+            }
+            var sw = Stopwatch.StartNew();
+            // Save-scum gauntlet (future known, retries allowed): a lost fight is replayed with stronger bots
+            // (GAUNTLET_RETRY, comma list); if all lose, the previous K fights (GAUNTLET_BACK, comma list of depths) are
+            // replayed with the strongest bot from their entering HP and kept if the fight we died in is entered with more
+            // HP, then the retries run again. GFIGHT lines are printed for the final trajectory at the end of the run.
+            var retryBots = (Environment.GetEnvironmentVariable("GAUNTLET_RETRY") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries);
+            var backDepths = (Environment.GetEnvironmentVariable("GAUNTLET_BACK") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries).Select(int.Parse).ToArray();
+            string strongBot = retryBots.Length > 0 ? retryBots[^1] : botName;
+            int n = fights.Count;
+            var res = new (BotRunner.Result r, int enter, string bot)?[n];
+            int retries = 0, backtracks = 0;
+            // GAUNTLET_INDEPENDENT=1: every fight starts from the human's recorded HP (no carry-over); a lost fight does not
+            // end the run (cleared = every fight won)
+            bool independent = Environment.GetEnvironmentVariable("GAUNTLET_INDEPENDENT") == "1";
+            int Enter(int i, double g) => independent ? fights[i].Scenario.Loadout.CurrentHp
+                : (int)Math.Min(fights[i].Scenario.Loadout.MaxHp, Math.Round(fights[i].Scenario.Loadout.CurrentHp - g));
+            var firstWon = new bool[n];
+            double GapAfter(int i) => (fights[i].Scenario.Loadout.CurrentHp - fights[i].HumanDamageTaken) - res[i]!.Value.r.Hp;
+            double GapBefore(int i) => i == 0 ? 0 : GapAfter(i - 1);
+            async Task<BotRunner.Result> Play(int i, int enter, string bn)
+            {
+                var f = fights[i];
+                var sc = f.Scenario with { Loadout = f.Scenario.Loadout with { CurrentHp = enter } };
                 if (seed != null && path!.Offset(f.Floor) is { } off) { sc = sc with { Seed = seed }; GameShim.MonsterRngOffset = off; }
                 else GameShim.MonsterRngOffset = null;
-                ICombatBot bot = MakeBot(botName);
-                if (teach != null) bot = new Sts2Sim.Learning.RecordingTeacherBot(bot, teach, $"g_{f.Scenario.Name}");
-                var r = await BotRunner.PlayCombat(bot, sc);
-                int humanAfter = lo.CurrentHp - f.HumanDamageTaken;
-                int lost = r.Won ? enter - r.Hp : enter;
+                ICombatBot bot = MakeBot(bn);
+                if (teach != null) bot = new Sts2Sim.Learning.RecordingTeacherBot(bot, teach, $"g_{f.Scenario.Name}{(bn == botName ? "" : "#" + bn)}");
+                // one line per attempt: shows which fight a worker is on, and keeps the stall watchdog informed
+                Console.WriteLine($"FSTART {f.Scenario.Name} bot {bn} hp {enter}");
+                var pr = await BotRunner.PlayCombat(bot, sc);
+                if (pr.Error != null) Console.WriteLine($"FLIMIT {f.Scenario.Name} bot {bn} turns {pr.Turns} sec {pr.Ms / 1000:F0}: {pr.Error}");
+                return pr;
+            }
+            async Task<bool> PlayWithRetries(int i, int enter)
+            {
+                var r = await Play(i, enter, botName); res[i] = (r, enter, botName); firstWon[i] = r.Won;
+                foreach (var rb in retryBots)
+                {
+                    if (res[i]!.Value.r.Won || res[i]!.Value.r.Error?.StartsWith("limit") == true) break;
+                    retries++;
+                    var r2 = await Play(i, enter, rb);
+                    Console.WriteLine("GRETRY " + System.Text.Json.JsonSerializer.Serialize(new { run = run.Key, fights[i].Floor, enc = fights[i].Scenario.Encounter, enter, bot = rb, won = r2.Won, hp = r2.Hp }));
+                    res[i] = (r2, enter, rb);
+                }
+                return res[i]!.Value.r.Won;
+            }
+            int botDiedFloor = -1, survived = 0;
+            // GAUNTLET_ONLY_FLOOR=f (with GAUNTLET_INDEPENDENT=1): play only the fight on that floor (quick probes)
+            int onlyFloor = EnvInt("GAUNTLET_ONLY_FLOOR", -1);
+            for (int i = 0; i < n; i++)
+            {
+                if (onlyFloor >= 0 && fights[i].Floor != onlyFloor) { if (independent) res[i] = (new BotRunner.Result(true, fights[i].Scenario.Loadout.CurrentHp - fights[i].HumanDamageTaken, fights[i].Scenario.Loadout.MaxHp, 0, 0, 0, 0, "skipped"), fights[i].Scenario.Loadout.CurrentHp, "skip"); continue; }
+                int enter = Enter(i, GapBefore(i));
+                if (enter <= 0) { botDiedFloor = fights[i].Floor; break; }
+                if (await PlayWithRetries(i, enter)) continue;
+                if (independent) { if (botDiedFloor < 0) botDiedFloor = fights[i].Floor; continue; }
+                bool saved = false;
+                foreach (int depth in backDepths)
+                {
+                    int j0 = Math.Max(0, i - depth);
+                    if (j0 == i) continue;
+                    backtracks++;
+                    var keep = res.ToArray();
+                    int oldEnter = enter;
+                    bool ok = true;
+                    for (int j = j0; j < i && ok; j++)
+                    {
+                        int ej = Enter(j, GapBefore(j));
+                        if (ej <= 0) { ok = false; break; }
+                        var rj = await Play(j, ej, strongBot);
+                        if (!rj.Won) { ok = false; break; }
+                        // keep the better of the old and new result when the entering HP is unchanged
+                        if (keep[j] is { } kj && kj.enter == ej && kj.r.Won && kj.r.Hp > rj.Hp) res[j] = kj; else res[j] = (rj, ej, strongBot);
+                    }
+                    int newEnter = ok ? Enter(i, GapBefore(i)) : -1;
+                    Console.WriteLine("GBACK " + System.Text.Json.JsonSerializer.Serialize(new { run = run.Key, fights[i].Floor, enc = fights[i].Scenario.Encounter, depth, oldEnter, newEnter }));
+                    if (!ok || newEnter <= oldEnter) { res = keep; continue; }
+                    enter = newEnter;
+                    if (await PlayWithRetries(i, enter)) { saved = true; break; }
+                }
+                if (!saved) { botDiedFloor = fights[i].Floor; break; }
+            }
+            double botLoss = 0, humanLoss = 0;
+            for (int i = 0; i < n && res[i] is { } x; i++)
+            {
+                bool fw = firstWon[i];
+                var f = fights[i];
+                int lost = x.r.Won ? x.enter - x.r.Hp : x.enter;
                 Console.WriteLine("GFIGHT " + System.Text.Json.JsonSerializer.Serialize(new { run = run.Key, f.Floor, f.Act, room = f.RoomType, enc = f.Scenario.Encounter,
-                    enter, humanEnter = lo.CurrentHp, maxHp = lo.MaxHp, won = r.Won, botLost = lost, humanLost = f.HumanDamageTaken, humanDied = f.HumanDied, r.Turns, ms = Math.Round(r.Ms), r.Error }));
-                if (!r.Won) { botDiedFloor = f.Floor; break; }
-                survived++; botLoss += lost; humanLoss += f.HumanDamageTaken;
-                gap = humanAfter - r.Hp;
+                    enter = x.enter, humanEnter = f.Scenario.Loadout.CurrentHp, maxHp = f.Scenario.Loadout.MaxHp, won = x.r.Won, botLost = lost, humanLost = f.HumanDamageTaken,
+                    humanDied = f.HumanDied, x.r.Turns, ms = Math.Round(x.r.Ms), x.r.Error, bot = x.bot, firstWon = fw }));
+                if (x.r.Won) { survived++; botLoss += lost; humanLoss += f.HumanDamageTaken; }
+                if (!x.r.Won && !independent) break;
             }
             Console.WriteLine("GAUNTLET " + System.Text.Json.JsonSerializer.Serialize(new { run = run.Key, character = fights[0].Scenario.Character, asc = fights[0].Scenario.Ascension,
                 humanWon, fights = fights.Count, survived, cleared = botDiedFloor < 0, botDiedFloor, humanLastFloor = fights[^1].Floor,
-                botLoss, humanLoss, minutes = Math.Round(sw.Elapsed.TotalMinutes, 1), bot = botName, sameSeed = seed != null, paths = path?.Paths ?? 0, seededFloors = path?.Floors.Count ?? 0, pathError = path?.Error }));
+                botLoss, humanLoss, minutes = Math.Round(sw.Elapsed.TotalMinutes, 1), bot = botName, retries, backtracks, independent, sameSeed = seed != null, paths = path?.Paths ?? 0, seededFloors = path?.Floors.Count ?? 0, pathError = path?.Error }));
             GameShim.MonsterRngOffset = null;
         }
         return 0;

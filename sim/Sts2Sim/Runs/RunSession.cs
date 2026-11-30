@@ -85,6 +85,12 @@ public sealed class RunSession
     /// <summary>Called before each map move with a serialized checkpoint of the run (between rooms).</summary>
     public Action<RunSession, byte[]>? CheckpointSink;
 
+    /// <summary>Checked between steps: true ends <see cref="Play"/> early (branch evaluation up to a horizon). Null = play to the end.</summary>
+    public Func<RunSession, bool>? Halt;
+    /// <summary>The caller already launched the run and loaded the current room (live game save, LoadIntoLatestMapCoord).</summary>
+    public bool SkipLaunch;
+    public bool Halted { get; private set; }
+
     /// <summary>Called right before walking into a boss room (deck snapshots for deck-power analysis).</summary>
     public Action<RunSession>? BossSink;
 
@@ -167,7 +173,7 @@ public sealed class RunSession
         string? error = null;
         try
         {
-            if (_resumed) RunManager.Instance.Launch();
+            if (_resumed) { if (!SkipLaunch) RunManager.Instance.Launch(); }
             else
             {
                 await RunManager.Instance.FinalizeStartingRelics();
@@ -178,9 +184,10 @@ public sealed class RunSession
             {
                 await Settle();
                 if (IsOver()) break;
+                if (Halt != null && Halt(this)) { Halted = true; break; }
                 await Next();
             }
-            if (!IsOver()) error = "step limit";
+            if (!IsOver() && !Halted) error = "step limit";
         }
         catch (Exception e) { error = $"{e.GetType().Name}: {e.Message.Split('\n')[0]} @ {e.StackTrace?.Split('\n').FirstOrDefault(l => l.Contains("MegaCrit") || l.Contains("Sts2Sim"))?.Trim()}"; }
         finally { RewardsSet.testSelector = null; WriteFloorStats(Run); }

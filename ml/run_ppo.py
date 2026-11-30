@@ -17,6 +17,7 @@ import json
 
 import numpy as np
 import torch
+import os
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -100,6 +101,52 @@ def batch(d, idx, device):
     return [torch.from_numpy(d[n][idx]).to(device) for n in NAMES]
 
 
+class RunTfNet(nn.Module):
+    """Transformer run net: one token per global state, deck card (with counts), relic / context, potion and candidate;
+    self-attention over all of them, so a candidate card can attend to the deck it would join. Same inputs/outputs as RunNet."""
+
+    def __init__(self, vocab, d=128, layers=3, heads=4):
+        super().__init__()
+        self.tok = nn.Embedding(token_count(vocab), 48, padding_idx=0)
+        self.char = nn.Embedding(len(vocab["characters"]) + 1, 8)
+        self.kind = nn.Embedding(5, d)  # global, deck, relic, potion, candidate
+        self.p_global = nn.Linear(G + 8, d)
+        self.p_deck = nn.Linear(48 + 2, d)
+        self.p_relic = nn.Linear(48, d)
+        self.p_potion = nn.Linear(48, d)
+        self.p_cand = nn.Linear(48 + CANDF, d)
+        enc = nn.TransformerEncoderLayer(d, heads, 2 * d, dropout=0.1, activation="gelu", batch_first=True, norm_first=True)
+        self.tf = nn.TransformerEncoder(enc, layers, enable_nested_tensor=False)
+        self.out_norm = nn.LayerNorm(d)
+        self.score = mlp(2 * d, d, 1)
+        self.value = mlp(d, d, 1, drop=0.2)
+
+    def forward(self, g, ch, deck_c, deck_n, relics, potions, cand_tok, cand_f, cand_mask):
+        B = g.shape[0]
+        glob = self.p_global(torch.cat([g, self.char(ch[:, 0])], -1)).unsqueeze(1)
+        deck = self.p_deck(torch.cat([self.tok(deck_c), deck_n], -1))
+        rel = self.p_relic(self.tok(relics))
+        pot = self.p_potion(self.tok(potions))
+        cand = self.p_cand(torch.cat([self.tok(cand_tok), cand_f], -1))
+        parts = [glob, deck, rel, pot, cand]
+        toks = torch.cat([t + self.kind.weight[k] for k, t in enumerate(parts)], 1)
+        mask = torch.cat([torch.ones(B, 1, dtype=torch.bool, device=g.device), deck_c > 0, relics > 0, potions > 0, cand_mask > 0], 1)
+        h = self.out_norm(self.tf(toks, src_key_padding_mask=~mask))
+        hg, hc = h[:, 0], h[:, -cand_tok.shape[1]:]
+        logits = self.score(torch.cat([hg.unsqueeze(1).expand(-1, hc.shape[1], -1), hc], -1)).squeeze(-1)
+        logits = logits.masked_fill(cand_mask <= 0, -1e9)
+        return logits, self.value(hg).squeeze(-1)
+
+
+def make_run_net(vocab, sd=None, arch=None):
+    """RunTfNet when arch == "tf" or the checkpoint is a transformer (keys "tf."), else RunNet; loads sd if given."""
+    tf = arch == "tf" or (sd is not None and any(k.startswith("tf.") for k in sd))
+    net = RunTfNet(vocab) if tf else RunNet(vocab)
+    if sd is not None:
+        load_grown(net, sd)
+    return net
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd"); ap.add_argument("--vocab", required=True)
@@ -112,9 +159,8 @@ def main():
     args = ap.parse_args()
     vocab = json.load(open(args.vocab))
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    net = RunNet(vocab).to(device)
-    if args.init:
-        load_grown(net, torch.load(args.init, map_location=device))
+    ap_arch = os.environ.get("RUN_ARCH")
+    net = make_run_net(vocab, torch.load(args.init, map_location="cpu") if args.init else None, ap_arch).to(device)
 
     if args.cmd == "init":
         torch.save(net.state_dict(), args.out)

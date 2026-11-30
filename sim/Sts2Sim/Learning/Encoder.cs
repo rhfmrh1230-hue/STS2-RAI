@@ -1,8 +1,11 @@
 using System.Text.Json;
+using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.MonsterMoves.Intents;
 using MegaCrit.Sts2.Core.Rooms;
+using MegaCrit.Sts2.Core.Runs;
 
 namespace Sts2Sim.Learning;
 
@@ -45,10 +48,12 @@ public static class Encoder
     public const int MaxHand = 12, MaxUnits = 8;
     public const int SchemaVersion = 1;
 
-    public static void WriteState(Utf8JsonWriter w, CombatSession s, IReadOnlyList<SimAction> cands)
+    /// <summary>What the encoder needs from a decision point: filled by the simulator session or by the in-game mod.</summary>
+    public sealed record Context(Player Player, ICombatState State, IRunState Run, RoomType RoomType, DecisionKind Decision, CardSelectPrompt? PendingSelect);
+
+    public static void WriteState(Utf8JsonWriter w, Context s, IReadOnlyList<SimAction> cands)
     {
         var pcs = s.Player.PlayerCombatState!;
-        var cs = s.State!;
         var me = s.Player.Creature;
         w.WriteStartObject();
         w.WriteNumber("v", SchemaVersion);
@@ -61,7 +66,7 @@ public static class Encoder
                      me.CurrentHp, me.MaxHp, me.Block, pcs.Energy, pcs.MaxEnergy, pcs.Stars, pcs.TurnNumber,
                      s.RoomType == RoomType.Monster ? 1 : 0, s.RoomType == RoomType.Elite ? 1 : 0, s.RoomType == RoomType.Boss ? 1 : 0,
                      s.Run.CurrentActIndex, s.Run.AscensionLevel, pcs.DrawPile.Cards.Count, pcs.DiscardPile.Cards.Count,
-                     pcs.ExhaustPile.Cards.Count, pcs.Hand.Cards.Count, Bots.Heuristic.IncomingDamage(s),
+                     pcs.ExhaustPile.Cards.Count, pcs.Hand.Cards.Count, IncomingDamage(s),
                      s.Player.PotionSlots.Count, s.Player.Potions.Count(),
                  })
             w.WriteNumberValue(x);
@@ -144,9 +149,24 @@ public static class Encoder
         w.WriteEndObject();
     }
 
-    public static List<Creature> UnitOrder(CombatSession s)
+    /// <summary>Damage the displayed intents will deal to the player this enemy turn (before block).</summary>
+    public static int IncomingDamage(Context s)
     {
-        var all = s.State!.Creatures;
+        var me = s.Player.Creature;
+        int total = 0;
+        foreach (var e in s.State.Enemies)
+        {
+            if (!e.IsAlive || e.Monster == null) continue;
+            foreach (var intent in e.Monster.NextMove.Intents)
+                if (intent is AttackIntent atk)
+                    total += atk.GetTotalDamage([me], e);
+        }
+        return total;
+    }
+
+    public static List<Creature> UnitOrder(Context s)
+    {
+        var all = s.State.Creatures;
         return all.Where(c => c == s.Player.Creature).Concat(all.Where(c => c != s.Player.Creature)).Take(MaxUnits).ToList();
     }
 

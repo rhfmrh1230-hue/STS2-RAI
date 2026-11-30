@@ -14,7 +14,15 @@
 4. MLP로 진행. 트랜스포머 검토는 사용자 지시로 중단(코드 보존, 사용자가 다시 지시할 때만 재개).
 - 상세 현황: `PROGRESS.md`. 밤샘/실험 원본 기록: `_userdata/loop/log.md`.
 
-## 2. 에이전트 구성 (`.claude/agents/`)
+## 1.5 자동 학습 루프 (사용자 지시, 2026-11-29) — 기본 운영 방식
+- CPU 작업은 데몬 `tools/rai_loop/loop.py`가 끝없이 돌린다: 수집 → 학습 → dev41 채택 평가 → (채택 시) test_eval·A10 평가 → 다음 라운드.
+- 런 선택 고리도 같은 데몬: 배경 교사(`PROBE_MODE=runteach`, 같은 시드 분기 비교, 6코어 상시) → 라벨 `_userdata/data/runteach/gen*` → `tools/rai_loop/run_train.py`(사람 기보 + 교사 라벨) → A10 고정 64시드 짝 비교로 채택. 런 작업 빌드는 `build_rt3`(HEAD+runteach), 전투 작업은 `build_dev3`.
+- 상태 `_userdata/loop/auto/state.json`, 이벤트 `events.jsonl`, 설정 `config.json`(실행 중 수정 가능, 매 틱 다시 읽음), 사람용 기록 `_userdata/loop/log.md`, 현재 상태 `_userdata/loop/status.md`.
+- 메인 세션의 역할: 사용자가 물을 때 로그를 읽고 해석해 보고, 필요하면 코드·설정을 고친다. 루프가 하는 작업을 에이전트로 따로 띄우지 않는다.
+- 데몬 재시작: `kill $(cat _userdata/loop/auto/daemon.pid)` 후 `nohup setsid python3 tools/rai_loop/loop.py >> _userdata/loop/auto/daemon.log 2>&1 &` (워커는 계속 돌고, 데몬은 state.json에서 이어감). 막히면 state.json의 `blocked`를 지우면 재개.
+- 루프 코드를 고칠 때 실행 중인 빌드(`config.build`)는 건드리지 않는다. 새 빌드는 새 경로에 만들고, 빌드가 바뀌면 챔피언 dev 결과를 다시 잰다(코드가 자동 처리).
+
+## 2. 에이전트 구성 (`.claude/agents/`) — 루프 밖의 별도 작업(시뮬레이터 수정, 검증 등)에만 사용
 | 에이전트 | 역할 |
 |---|---|
 | 조율 (메인 세션) | 계획, 배정, 사용자 보고. 무거운 작업을 직접 띄우지 않는다. 보고 숫자는 검증 에이전트 확인분만 쓴다. |
@@ -33,6 +41,11 @@
 6. **속도 예측은 실측으로**: 긴 작업은 시작 10분 뒤 실제 속도를 재서 종료 시각을 다시 알린다. 예측이 틀리면 즉시 알린다.
 7. **보고 주기**: 긴 작업은 33%·66%·100% 지점마다 **중간 결과 표**와 함께 보고(사용자 부재 시 `_userdata/loop/log.md`에 기록).
 8. **보고 형식**: 무엇이 끝났는지 / 숫자(이전 대비) / 실패와 원인 / 다음 할 일. 실수는 숨기지 않고 먼저 말한다.
+9. **결과 보고 누락 금지 (2026-11-29 사용자 지시)**:
+   - 결과는 나오는 즉시 먼저 보고한다(사용자 메시지를 기다리지 않는다). 장치: `tools/rai_loop/wait_new_results.py` — 시간 제한 없이 log.md의 새 결과 줄을 기다렸다가 끝나며 깨운다. 프로젝트 Stop 훅(asyncRewake)이 매 응답 종료 때 자동으로 건다(중복 방지 잠금). 훅이 아직 로드되지 않은 세션에서는 같은 스크립트를 `run_in_background` Bash로 걸고, 끝나면 보고한 뒤 같은 턴에 다시 건다. 시간 제한이 있는 Monitor는 결과 감시에 쓰지 않는다.
+   - 프로젝트 훅(`.claude/settings.json` UserPromptSubmit → `tools/rai_loop/hook_new_results.py`)이 사용자 메시지마다 지난번 이후 새 결과 줄을 붙여 준다. 그 내용이 보이면 다른 답보다 먼저 보고한다.
+   - 사용자가 결과를 물으면 "진행 중"이라고 답하기 전에 log.md와 해당 출력 파일을 직접 확인한다.
+   - 프로세스 종료에 `pkill -f`/`pgrep -f`를 쓰지 않는다(자기 셸을 잡음). pid를 확인해 `kill <pid>`.
 
 ## 4. 운영 주의
 - 게임 상태는 전역: 한 프로세스 = 한 전투/런. 병렬은 프로세스로.

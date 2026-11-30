@@ -80,7 +80,7 @@ public sealed class SelfPlay(OnnxModel model, string outPath, double temperature
     static string EncodeState(CombatSession s, IReadOnlyList<SimAction> cands)
     {
         using var ms = new MemoryStream();
-        using (var w = new Utf8JsonWriter(ms)) Encoder.WriteState(w, s, cands);
+        using (var w = new Utf8JsonWriter(ms)) EncoderSession.WriteState(w, s, cands);
         return Encoding.UTF8.GetString(ms.ToArray());
     }
 
@@ -108,7 +108,7 @@ public sealed class RecordingNetBot(OnnxModel model, StreamWriter output, double
         {
             var cands = s.LegalActions();
             using var ms = new MemoryStream();
-            using (var w = new Utf8JsonWriter(ms)) Encoder.WriteState(w, s, cands);
+            using (var w = new Utf8JsonWriter(ms)) EncoderSession.WriteState(w, s, cands);
             string stateJson = Encoding.UTF8.GetString(ms.ToArray());
             using var doc = JsonDocument.Parse(stateJson);
             var x = new Featurizer.Sample();

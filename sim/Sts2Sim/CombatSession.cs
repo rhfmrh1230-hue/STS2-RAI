@@ -24,32 +24,8 @@ namespace Sts2Sim;
 
 // ---------------------------------------------------------------- actions
 
-/// <summary>An agent decision. Serializable by value; a combat is fully determined by its base + action list.</summary>
-public abstract record SimAction;
-/// <summary>Play the card at <paramref name="HandIndex"/>; <paramref name="TargetId"/> is a Creature.CombatId (null = untargeted).</summary>
-public sealed record PlayCard(int HandIndex, uint? TargetId) : SimAction;
-public sealed record EndTurn : SimAction;
-public sealed record UsePotion(int Slot, uint? TargetId) : SimAction;
-/// <summary>Answer a pending card-selection prompt with option indices.</summary>
-public sealed record Choose(ImmutableArray<int> Indices) : SimAction
-{
-    public override string ToString() => $"Choose([{string.Join(",", Indices)}])";
-    // value equality on contents (ImmutableArray compares by reference)
-    public bool Equals(Choose? other) => other is not null && Indices.AsSpan().SequenceEqual(other.Indices.AsSpan());
-    public override int GetHashCode() { var h = new HashCode(); foreach (var i in Indices) h.Add(i); return h.ToHashCode(); }
-}
-
-/// <summary>
-/// Determinization: re-randomize hidden information (draw pile order and all combat RNG streams: shuffles, generated
-/// cards, monster AI, random targets, ...) from <paramref name="Seed"/>. Used before look-ahead so search cannot exploit
-/// the real future. Recorded like any action, so snapshots containing it restore exactly.
-/// </summary>
-public sealed record Reseed(ulong Seed) : SimAction;
-
-public enum DecisionKind { Play, CardSelect, CombatOver }
 
 /// <summary>A pending card-selection prompt raised by a card/power effect.</summary>
-public sealed record CardSelectPrompt(IReadOnlyList<CardModel> Options, int MinSelect, int MaxSelect);
 
 // ---------------------------------------------------------------- setup / snapshot
 
@@ -310,7 +286,7 @@ public sealed class CombatSession
             throw new SimStuckException($"more than {MaxActionsPerTurn} actions in turn {turn}: {Describe()} last=[{string.Join("; ", Snapshot.Actions.TakeLast(6))}]");
     }
 
-    static readonly RunRngType[] CombatRngs =
+    internal static readonly RunRngType[] CombatRngs =
     [
         RunRngType.Shuffle, RunRngType.CombatCardGeneration, RunRngType.CombatPotionGeneration, RunRngType.CombatCardSelection,
         RunRngType.CombatEnergyCosts, RunRngType.CombatTargets, RunRngType.MonsterAi, RunRngType.Niche, RunRngType.CombatOrbs,
@@ -533,7 +509,11 @@ sealed class SimCardSelector : ICardSelector
     public Task<IEnumerable<CardModel>> GetSelectedCards(IEnumerable<CardModel> options, int minSelect, int maxSelect)
     {
         if (Pending != null) throw new InvalidOperationException("Nested card selection prompts.");
-        Pending = new CardSelectPrompt(options.ToList(), minSelect, maxSelect);
+        var cards = options.ToList();
+        // The game's selector API passes 0..1 even though the curse screen disables Skip.
+        bool mustPick = GameShim.ChooseScreenMustPick || CardSelectPrompt.IsKnowledgeCurse(cards);
+        GameShim.ChooseScreenMustPick = false;
+        Pending = new CardSelectPrompt(cards, mustPick ? Math.Max(1, minSelect) : minSelect, maxSelect);
         _tcs = new TaskCompletionSource<IEnumerable<CardModel>>(TaskCreationOptions.RunContinuationsAsynchronously);
         return _tcs.Task;
     }

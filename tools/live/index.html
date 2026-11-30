@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>STS2 전투 계획</title>
+<style>
+:root{--bg:#14161a;--fg:#e8e6e1;--mut:#9aa0a6;--card:#1e2127;--acc:#f0b429;--ok:#5cc489;--bad:#ef6a6a;--line:#2c3038}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,-apple-system,"Malgun Gothic",sans-serif}
+header{position:sticky;top:0;background:var(--bg);border-bottom:1px solid var(--line);padding:10px 16px;z-index:2}
+h1{font-size:17px;margin:0} .sub{color:var(--mut);font-size:13px}
+main{padding:12px 16px;max-width:1500px;margin:0 auto}
+.cols{display:grid;grid-template-columns:1fr;gap:16px} @media(min-width:1000px){.cols{grid-template-columns:1fr 1fr}}
+.colh{font-weight:700;margin:6px 0 0} .colsub{color:var(--mut);font-size:13px}
+.now{background:var(--card);border:2px solid var(--ok);border-radius:12px;padding:14px;margin:10px 0}
+.nowa{font-size:20px;font-weight:700;margin:6px 0} .nowt{color:var(--mut);font-size:13px}
+.hl li.done{color:var(--mut);text-decoration:line-through} .hl li.curstep{color:var(--ok);font-weight:700}
+.turn{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:10px 0}
+.turn.cur{border-color:var(--acc)} .th{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.tn{font-weight:700;color:var(--acc)} .st{color:var(--mut);font-size:13px}
+ol{margin:6px 0 2px 20px;padding:0} li{margin:3px 0} li.end{color:var(--mut)}
+.hand,.en{font-size:13px;color:var(--mut);margin-top:4px} .won{color:var(--ok)} .lost{color:var(--bad)}
+button{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:14px;cursor:pointer}
+.nav{display:flex;gap:8px;margin-top:6px}
+.ch{background:var(--card);border:1px solid var(--acc);border-radius:10px;padding:10px 12px;margin:10px 0}
+.ck{font-weight:700} .opt{display:flex;align-items:center;gap:8px;margin:4px 0;font-size:14px}
+.bar{height:8px;background:var(--acc);border-radius:4px} .pct{width:44px;text-align:right;color:var(--mut);font-variant-numeric:tabular-nums}
+.best{color:var(--acc);font-weight:700} .fx{color:var(--mut);font-size:12px;margin-left:2px} .note{color:var(--mut);font-size:12px;margin-top:4px}
+</style></head><body>
+<header><h1 id="t">STS2 전투 계획</h1><div class="sub" id="s">불러오는 중...</div>
+<div class="nav"><button onclick="mv(-1)">◀ 이전 턴</button><button onclick="mv(1)">다음 턴 ▶</button><button onclick="cur=0;render()">처음</button></div></header>
+<main><section id="c"></section>
+<div class="cols"><div><div class="colh">오라클 계획 (미래를 앎)</div><div id="m"></div></div>
+<div><div class="colh">실시간 추천</div><div id="h" aria-live="polite"></div></div></div></main>
+<script>
+if (location.port === "8765") location.replace("http://" + location.hostname + ":8766/");
+let plan=null, cur=0, key="";
+// Korean names from the game's own localization (names_ko.json, built by tools/live/make_names.py)
+let NAMES={};
+const INT={Buff:"버프",Debuff:"디버프",DebuffStrong:"강한 디버프",Defend:"방어",Status:"상태이상",Sleep:"수면",Stun:"기절",Escape:"도주",
+  Unknown:"알 수 없음",Heal:"회복",Summon:"소환",CardDebuff:"카드 디버프",Hidden:"숨김",DeathBlow:"즉사"};
+fetch("names_ko.json").then(r=>r.json()).then(d=>{NAMES=d; key=""; ckey=""; liveKey="";}).catch(()=>{});
+function tr(x){return String(x??"").replace(/[A-Z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*/g,t=>NAMES[t]??INT[t]??t)}
+function esc(x){return tr(x).replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]))}
+function mv(d){ if(!plan||!plan.turns) return; cur=Math.max(0,Math.min(plan.turns.length-1,cur+d)); render(); document.getElementById("turn"+cur)?.scrollIntoView({block:"center"}); }
+function render(){
+  const m=document.getElementById("m"), s=document.getElementById("s"), t=document.getElementById("t");
+  if(!plan){m.innerHTML="";return}
+  if(plan.status!=="ready"){ t.textContent="STS2 전투 계획"; s.textContent=plan.message||plan.status; m.innerHTML=""; return }
+  t.innerHTML=`${esc(plan.floor)}층 ${esc(plan.encounter)} — <span class="${plan.won?'won':'lost'}">${plan.won?'승리':'패배'} 예상</span>`;
+  s.textContent=`HP ${plan.startHp} → ${plan.endHp} (잃는 HP ${plan.hpLost}) · 탐색 ${plan.bot} · 계산 ${plan.seconds}초 · 계획에서 벗어나면 이 계획은 맞지 않습니다`;
+  m.innerHTML=plan.turns.map((tu,i)=>{const st=tu.state;return `<div class="turn ${i===cur?'cur':''}" id="turn${i}" onclick="cur=${i};render()">
+   <div class="th"><span class="tn">${st.turn}턴</span><span class="st">HP ${st.hp}/${st.maxHp} · 방어도 ${st.block} · 에너지 ${st.energy}</span></div>
+   <ol>${tu.actions.map(a=>{const t=typeof a==="string"?a:a.text, fx=(typeof a==="string"?[]:a.effects)||[];
+      return `<li class="${t==='턴 종료'?'end':''}">${esc(t)}${fx.length?`<div class="fx">${fx.map(esc).join(" · ")}</div>`:""}</li>`}).join("")}</ol>
+   <div class="hand">손패: ${st.hand.map(esc).join(", ")}${st.potions.some(p=>p)?` · 포션: ${st.potions.filter(p=>p).map(esc).join(", ")}`:""}</div>
+   <div class="en">${st.enemies.map(e=>`${esc(e.name)} ${e.hp}/${e.maxHp}${e.block?` +${e.block}`:""} [${esc(e.intent)}]${e.powers.length?` (${e.powers.map(esc).join(", ")})`:""}`).join(" · ")}</div></div>`}).join("");
+}
+let liveKey = "";
+const liveStatus = {offline:"게임 연결 대기 중", idle:"전투 대기 중", busy:"행동 처리 중", unsupported:"이 상태는 추천할 수 없습니다"};
+function renderLive(result) {
+  const el = document.getElementById("h");
+  const a = result.action, v = result.view;
+  if (result.status !== "play" || !a || !v) {
+    el.innerHTML = '<div class="turn st">' + (liveStatus[result.status] || "추천기 연결 대기 중") + '</div>';
+    return;
+  }
+  const move = [a.type, a.slot ? a.slot + "번" : "", a.name, a.target ? "→ " + a.target : ""].filter(Boolean).join(" ");
+  el.innerHTML = `<div class="turn cur"><div class="th"><span class="tn">${esc(v.turn)}턴</span>
+    <span class="st">HP ${esc(v.hp)}/${esc(v.maxHp)} · 방어도 ${esc(v.block)} · 에너지 ${esc(v.energy)}</span></div>
+    <div class="nowa">${esc(move)}</div><div class="hand">손패: ${v.hand.map(esc).join(", ")}</div>
+    <div class="en">${v.enemies.map(e => `${esc(e.name)} · HP ${esc(e.hp)} · 방어도 ${esc(e.block)} [${esc(e.intent)}]`).join("<br>")}</div></div>`;
+}
+let ckey="";
+function renderChoices(c){
+  const el=document.getElementById("c");
+  if(!c||c.status!=="ready"){ el.innerHTML=c&&c.status==="computing"?`<div class="ch">${esc(c.message)}</div>`:""; return }
+  if(!c.decisions.length){ el.innerHTML=`<div class="ch"><span class="ck">${esc(c.floor)}층 선택 추천</span><div class="note">고를 것이 없습니다${c.error?` (${esc(c.error)})`:""}</div></div>`; return }
+  el.innerHTML=`<div class="ch"><span class="ck">${esc(c.floor)}층 선택 추천</span>`+c.decisions.map(d=>`<div style="margin-top:8px${d.untrained?';opacity:.45':''}"><div>${esc(d.kind)}${d.untrained?' — 학습되지 않은 선택 (참고하지 마세요)':''}</div>`+
+    d.options.map((o,i)=>o.prob==null
+      ?`<div class="opt"><span class="pct">${i+1}위</span><span class="${i===0?'best':''}">${esc(o.label)}</span></div>`
+      :`<div class="opt"><span class="pct">${(o.prob*100).toFixed(0)}%</span><span class="bar" style="width:${Math.max(4,o.prob*160)}px"></span><span class="${i===0&&!d.untrained?'best':''}">${esc(o.label)}</span></div>`).join("")+`</div>`).join("")+
+    `<div class="note">${esc(c.note||"")}</div></div>`;
+}
+async function pollChoices(){
+  try{ const r=await fetch("choices.json?"+Date.now()); const c=await r.json(); const k=JSON.stringify([c.status,c.floor,c.decisions?.length,c.message]); if(k!==ckey){ckey=k; renderChoices(c);} }catch(e){}
+  setTimeout(pollChoices,1500);
+}
+pollChoices();
+async function pollLive() {
+  let result;
+  try {
+    const r = await fetch("/advice", {cache:"no-store"});
+    if (!r.ok) throw new Error(r.status);
+    result = await r.json();
+  } catch { result = {status:"disconnected"}; }
+  const next = JSON.stringify(result);
+  if (next !== liveKey) { liveKey = next; renderLive(result); }
+  setTimeout(pollLive, 200);
+}
+pollLive();
+async function poll(){
+  try{ const r=await fetch("plan.json?"+Date.now()); const p=await r.json(); const k=JSON.stringify([p.status,p.encounter,p.floor,p.seconds,p.message]);
+       if(k!==key){ key=k; plan=p; cur=0; render(); } }catch(e){ document.getElementById("s").textContent="계획 파일을 기다리는 중..."; }
+  setTimeout(poll,1500);
+}
+document.addEventListener("keydown",e=>{ if(e.key==="ArrowRight") mv(1); if(e.key==="ArrowLeft") mv(-1); });
+poll();
+</script></body></html>

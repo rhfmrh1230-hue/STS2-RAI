@@ -38,7 +38,7 @@ public sealed class OnnxModel : IDisposable
     public static Featurizer.Sample? Featurize(CombatSession s, IReadOnlyList<SimAction> cands)
     {
         using var ms = new MemoryStream();
-        using (var w = new Utf8JsonWriter(ms)) Encoder.WriteState(w, s, cands);
+        using (var w = new Utf8JsonWriter(ms)) EncoderSession.WriteState(w, s, cands);
         using var doc = JsonDocument.Parse(ms.ToArray());
         var x = new Featurizer.Sample();
         return Featurizer.Fill(doc.RootElement, x) ? x : null;

@@ -70,7 +70,7 @@ public sealed class DataGen(string outPath) : IDisposable
             w.WriteStartObject();
             w.WriteNumber("a", chosen);
             w.WritePropertyName("s");
-            Encoder.WriteState(w, s, cands);
+            EncoderSession.WriteState(w, s, cands);
             w.WriteEndObject();
         }
         var json = Encoding.UTF8.GetString(ms.ToArray());
@@ -136,7 +136,7 @@ public sealed class RecordingTeacherBot(ICombatBot teacher, StreamWriter output,
                     w.WriteStartObject();
                     w.WriteNumber("a", idx);
                     w.WritePropertyName("s");
-                    Encoder.WriteState(w, r, cands);
+                    EncoderSession.WriteState(w, r, cands);
                     w.WriteEndObject();
                 }
                 var json = Encoding.UTF8.GetString(ms.ToArray());

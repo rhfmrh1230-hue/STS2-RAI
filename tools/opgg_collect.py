@@ -36,15 +36,55 @@ def _call(action, args):
         "Next-Action": action, "Accept": "text/x-component", "Content-Type": "text/plain;charset=UTF-8", "User-Agent": UA})
     with urllib.request.urlopen(req, timeout=60) as r:
         text = r.read().decode("utf-8", "replace")
-    for line in text.split("\n"):  # flight rows "<id>:<json>"; the action result is the row with {"ok":...}
-        m = re.match(r"^[0-9a-f]+:(\{.*)$", line)
-        if m and m.group(1).startswith('{"ok"'):
-            return json.loads(m.group(1))
+    return action_result(text)
+
+
+def flight_rows(text):
+    """Rows of a React flight response as {id: value text}. A row is "<id>:<json>\n", or a text chunk
+    "<id>:T<hex byte length>,<text>" with no newline after it (long strings are sent this way)."""
+    data = text.encode("utf-8")
+    rows, i = {}, 0
+    while i < len(data):
+        m = re.compile(rb"([0-9a-f]+):").match(data, i)
+        if not m:
+            nl = data.find(b"\n", i)
+            i = len(data) if nl < 0 else nl + 1
+            continue
+        key, i = m.group(1).decode(), m.end()
+        t = re.compile(rb"T([0-9a-f]+),").match(data, i)
+        if t:
+            n = int(t.group(1), 16)
+            rows[key] = ("text", data[t.end():t.end() + n].decode("utf-8", "replace"))
+            i = t.end() + n
+        else:
+            nl = data.find(b"\n", i)
+            nl = len(data) if nl < 0 else nl
+            rows[key] = ("json", data[i:nl].decode("utf-8", "replace"))
+            i = nl + 1
+    return rows
+
+
+def action_result(text):
+    """The action's return value (the row {"ok":...}), with "$<id>" references to text chunks filled in."""
+    rows = flight_rows(text)
+
+    def fill(v):
+        if isinstance(v, dict):
+            return {k: fill(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [fill(x) for x in v]
+        if isinstance(v, str) and v.startswith("$") and rows.get(v[1:], ("",))[0] == "text":
+            return rows[v[1:]][1]
+        return v
+
+    for kind, value in rows.values():
+        if kind == "json" and value.startswith('{"ok"'):
+            return fill(json.loads(value))
     raise RuntimeError("no action result in response: " + text[:200])
 
 
-def first_page():
-    req = urllib.request.Request(BASE, headers={"User-Agent": UA})
+def first_page(win=True):
+    req = urllib.request.Request(BASE if win else BASE.replace("win=true", "win=false"), headers={"User-Agent": UA})
     with urllib.request.urlopen(req, timeout=60) as r:
         html = r.read().decode("utf-8", "replace")
     flight = "".join(json.loads('"' + c + '"') for c in re.findall(r'self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)', html))
@@ -58,26 +98,33 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out"); ap.add_argument("--build", default="v0.111.1"); ap.add_argument("--since", default="2026-11-13")
     ap.add_argument("--delay", type=float, default=1.5); ap.add_argument("--max-pages", type=int, default=2000)
+    ap.add_argument("--min-asc", type=int, default=0, help="only runs of at least this ascension (checked on the list entry)")
+    ap.add_argument("--skip-dir", action="append", default=[], help="folder whose opgg_* runs are already owned (repeatable)")
+    ap.add_argument("--losses", action="store_true", help="collect lost runs instead of won runs (keep them in their own folder)")
+    ap.add_argument("--max-runs", type=int, default=0, help="stop after saving this many runs (0 = no limit)")
     a = ap.parse_args()
+    want_win = not a.losses
     os.makedirs(a.out, exist_ok=True)
     state_path = os.path.join(a.out, "_cursor.json")
     state = json.load(open(state_path)) if os.path.exists(state_path) else {}
     have = {f.split("_")[1] for f in os.listdir(a.out) if f.startswith("opgg_")}
+    owned = {f.split("_")[1] for d in a.skip_dir for f in os.listdir(d) if f.startswith("opgg_")}
     failed_path = os.path.join(a.out, "_failed.json")
     failed = set(json.load(open(failed_path))) if os.path.exists(failed_path) else set()
     if state.get("after"):
         cursor, pages, runs = state["after"], state.get("pages", 0), []
         info = {"hasNextPage": True, "endCursor": cursor}
     else:
-        runs, info = first_page(); pages = 1
+        runs, info = first_page(want_win); pages = 1
     saved = scanned = 0
     while True:
         oldest = None
         for r in runs:
             scanned += 1
             oldest = r.get("startedAt") or oldest
-            if (r.get("buildId") != a.build or not r.get("win") or r.get("gameMode") != "standard"
-                    or len(r.get("participants", [])) != 1 or r["id"] in have):
+            if (r.get("buildId") != a.build or bool(r.get("win")) != want_win or r.get("gameMode") != "standard"
+                    or len(r.get("participants", [])) != 1 or r["id"] in have or r["id"] in owned
+                    or (r.get("ascension") or 0) < a.min_asc):
                 continue
             time.sleep(a.delay)
             try:
@@ -90,11 +137,13 @@ def main():
                 continue
             json.dump(raw, open(os.path.join(a.out, f"opgg_{r['id']}_{raw.get('seed', '')}.run"), "w"))
             have.add(r["id"]); saved += 1
+            if a.max_runs and saved >= a.max_runs:
+                break
         print(f"page {pages}: scanned {scanned}, saved {saved} (total {len(have)}), oldest {oldest}", flush=True)
-        if not info.get("hasNextPage") or pages >= a.max_pages or (oldest and oldest[:10] < a.since):
+        if (a.max_runs and saved >= a.max_runs) or not info.get("hasNextPage") or pages >= a.max_pages or (oldest and oldest[:10] < a.since):
             break
         time.sleep(a.delay)
-        res = call(LIST_ACTION, [{"after": info["endCursor"], "first": 20, "win": True}])
+        res = call(LIST_ACTION, [{"after": info["endCursor"], "first": 20, "win": want_win}])
         if not res.get("ok"):
             print("list call failed:", str(res)[:200]); break
         runs, info = res["data"]["runHistories"], res["data"]["pageInfo"]

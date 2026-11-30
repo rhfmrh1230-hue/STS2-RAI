@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- In-game mod: reads the visible combat state and writes it to a JSON file for the external advisor.
+       Read-only: it changes nothing in the game. Shares the state encoder with the simulator. -->
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>rai_advisor</AssemblyName>
+    <GameLib>$(MSBuildThisFileDirectory)../../_gamelib</GameLib>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="sts2"><HintPath>$(GameLib)/sts2.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="GodotSharp"><HintPath>$(GameLib)/GodotSharp.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="SmartFormat"><HintPath>$(GameLib)/SmartFormat.dll</HintPath><Private>false</Private></Reference>
+    <Compile Include="../../sim/Sts2Sim/Learning/Encoder.cs" Link="Shared/Encoder.cs" />
+    <Compile Include="../../sim/Sts2Sim/SimActions.cs" Link="Shared/SimActions.cs" />
+  </ItemGroup>
+</Project>

@@ -169,7 +169,7 @@ public sealed class SearchSelfPlay(OnnxModel model, string outPath, double tau =
     static string Encode(CombatSession s, IReadOnlyList<SimAction> cands)
     {
         using var ms = new MemoryStream();
-        using (var w = new Utf8JsonWriter(ms)) Encoder.WriteState(w, s, cands);
+        using (var w = new Utf8JsonWriter(ms)) EncoderSession.WriteState(w, s, cands);
         return Encoding.UTF8.GetString(ms.ToArray());
     }
 

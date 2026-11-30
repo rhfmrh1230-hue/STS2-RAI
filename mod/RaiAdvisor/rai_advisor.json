@@ -1,0 +1,10 @@
+{
+  "id": "rai_advisor",
+  "name": "RAI Advisor (read-only)",
+  "author": "STS2-RAI",
+  "description": "Writes the visible combat state to a local file so an external advisor can suggest the next move. Changes nothing in the game.",
+  "version": "0.1.0",
+  "has_pck": false,
+  "has_dll": true,
+  "affects_gameplay": false
+}

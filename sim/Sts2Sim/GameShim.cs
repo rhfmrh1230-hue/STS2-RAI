@@ -12,6 +12,15 @@ public static class GameShim
     /// <summary>Set when the game calls RunManager.WinRun (victory ends the run by killing the player afterwards).</summary>
     public static bool RunWon;
 
+    /// <summary>Called with "relic:ID" / "power:ID" whenever the game flashes a relic or power (it triggered). Null = off.</summary>
+    public static Action<string>? OnFlash;
+    static void RelicFlashPostfix(object __instance) { if (OnFlash != null && __instance is MegaCrit.Sts2.Core.Models.RelicModel r) OnFlash("relic:" + r.Id.Entry); }
+    static void PowerFlashPostfix(object __instance) { if (OnFlash != null && __instance is MegaCrit.Sts2.Core.Models.PowerModel p) OnFlash("power:" + p.Id.Entry); }
+
+    /// <summary>Set by the pending "choose a card" screen when it has no Skip button; consumed by the sim's card selector.</summary>
+    public static bool ChooseScreenMustPick;
+    static void ChooseScreenPrefix(IReadOnlyList<MegaCrit.Sts2.Core.Models.CardModel> cards, bool canSkip) => ChooseScreenMustPick = !canSkip && cards.Count > 0;
+
     public static void Install()
     {
         var h = new Harmony("sts2rai.gameshim");
@@ -37,6 +46,14 @@ public static class GameShim
         h.Patch(AccessTools.Method(cardDb, "StartCombat"), prefix: P(nameof(CardDbStartPrefix)));
         // same-seed reconstruction (SeedReplay): reseed monster AI like the game does at the recorded map coordinate
         h.Patch(AccessTools.Method(typeof(MegaCrit.Sts2.Core.Combat.CombatState), "CreateCreature"), postfix: P(nameof(CreateCreaturePostfix)));
+
+        // "choose a card" screens: the selector API always receives 0..1, the real screen only allows skipping when canSkip
+        h.Patch(AccessTools.Method(typeof(MegaCrit.Sts2.Core.Commands.CardSelectCmd), "FromChooseACardScreen"), prefix: P(nameof(ChooseScreenPrefix)));
+
+        // Effect log for the live overlay: relic / power "flash" = the game's own "this triggered" signal (no effect when unused)
+        h.Patch(AccessTools.Method(typeof(MegaCrit.Sts2.Core.Models.RelicModel), "Flash", [typeof(IEnumerable<MegaCrit.Sts2.Core.Entities.Creatures.Creature>)]),
+            postfix: P(nameof(RelicFlashPostfix)));
+        h.Patch(AccessTools.Method(typeof(MegaCrit.Sts2.Core.Models.PowerModel), "Flash"), postfix: P(nameof(PowerFlashPostfix)));
 
         // Speech bubbles: pure VFX, returns a node (null = none shown).
         h.Patch(AccessTools.Method(asm.GetType("MegaCrit.Sts2.Core.Commands.TalkCmd", true), "Play"), prefix: P(nameof(NullObjectPrefix)));
